@@ -84,3 +84,48 @@ def test_to_message_from_envelope():
     assert m.flagged and m.seen
     assert m.size == 4096
     assert m.message_id == "<abc@example.com>"
+
+
+class FlakyClient:
+    """Simula Zoho: il FETCH fallisce per intero se il blocco contiene l'UID 13."""
+
+    def __init__(self, bad=13):
+        self.bad = bad
+        self.calls = 0
+
+    def fetch(self, uids, items):
+        from imapclient import IMAPClient
+
+        self.calls += 1
+        if self.bad in uids:
+            raise IMAPClient.Error("UID FETCH failed")
+        return {u: {b"RFC822.SIZE": u} for u in uids}
+
+
+def test_fetch_isolates_bad_message(monkeypatch):
+    from purgio.core import imap
+
+    monkeypatch.setattr(imap, "RETRY_DELAY", 0)
+    backend = imap.ImapBackend.__new__(imap.ImapBackend)
+    backend.client = FlakyClient()
+    backend.skipped = {}
+    got = backend._fetch("INBOX", list(range(1, 21)), [b"RFC822.SIZE"])
+    assert sorted(got) == [u for u in range(1, 21) if u != 13]
+    assert backend.skipped == {"INBOX": [13]}
+
+
+def test_fetch_does_not_split_on_disconnect(monkeypatch):
+    import pytest
+    from imapclient import IMAPClient
+
+    from purgio.core import imap
+
+    class Dead:
+        def fetch(self, uids, items):
+            raise IMAPClient.AbortError("socket closed")
+
+    backend = imap.ImapBackend.__new__(imap.ImapBackend)
+    backend.client = Dead()
+    backend.skipped = {}
+    with pytest.raises(IMAPClient.AbortError):
+        backend._fetch("INBOX", [1, 2, 3], [b"RFC822.SIZE"])

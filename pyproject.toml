@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
     "imapclient>=3.0.1",
     "keyring>=25.0",
+    "platformdirs>=4.0",
 ]
 
 [project.optional-dependencies]

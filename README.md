@@ -43,8 +43,38 @@ Le regole sono salvate solo in locale.
 
 ## Stato
 
-In sviluppo. Oggi c'è solo la scansione da riga di comando, **in sola lettura**: le
-cartelle vengono aperte in modalità readonly e nulla viene modificato.
+In sviluppo. Oggi ci sono due comandi, **entrambi in sola lettura** sulla casella (le
+cartelle vengono aperte in modalità readonly e il flag "letto" non cambia):
+
+- `purgio scan`: classifica dei messaggi e dei corrispondenti più ingombranti;
+- `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete.
+
+## Backup
+
+Prima di togliere qualsiasi cosa dalla casella, Purgio la salva. Il backup è la rete di
+sicurezza su cui si appoggerà tutto il resto: **nessun messaggio verrà spostato nel Cestino
+se non è già presente e verificato nel backup**.
+
+```sh
+uv run purgio backup --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/posta
+```
+
+- Ogni messaggio diventa un file `.eml` (formato standard: si apre con Thunderbird,
+  Outlook o qualsiasi client), in `<account>/<cartella>/<anno>/<data>_<hash>.eml`.
+- Il file viene scritto, sincronizzato su disco e **riletto**: il messaggio conta come
+  salvato solo se lo SHA-256 coincide con quello scaricato.
+- Nell'archivio Purgio **scrive e basta**: non cancella e non sovrascrive mai un file.
+  Si sposa bene con snapshot (TrueNAS/ZFS) e backup deduplicati (borg, restic).
+- È **incrementale**: le esecuzioni successive scaricano solo i messaggi nuovi.
+- L'indice (SQLite) sta sul PC in `~/.local/share/purgio/`, non sulla share: SQLite su
+  SMB/NFS può dare problemi di lock. C'è un indice per ogni coppia account/cartella di
+  destinazione.
+- `--limit N` per una prova, `--months N` per salvare solo gli ultimi mesi.
+- Se il server rifiuta qualche messaggio, Purgio riprova, isola quello problematico,
+  prosegue con gli altri e lo segnala alla fine.
+
+La cartella di destinazione deve essere già montata (ad esempio una share SMB o NFS del
+NAS in `/etc/fstab` o con un automount).
 
 ## Installazione (sviluppo)
 
@@ -83,7 +113,7 @@ Struttura:
 
 ```
 src/purgio/
-  core/      backend di posta (IMAP), modelli, analisi; nessuna dipendenza dalla GUI
+  core/      backend di posta (IMAP), modelli, analisi, backup; nessuna dipendenza dalla GUI
   cli.py     riga di comando
   gui/       interfaccia PySide6 (da fare)
 ```

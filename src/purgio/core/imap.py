@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime
 from email.header import decode_header, make_header
@@ -13,6 +14,8 @@ from imapclient.response_types import Address, Envelope
 from purgio.core.models import Direction, MessageInfo
 
 FETCH_BATCH = 500
+RETRIES = 2
+RETRY_DELAY = 2.0  # secondi
 FETCH_ITEMS = [b"ENVELOPE", b"RFC822.SIZE", b"INTERNALDATE", b"FLAGS"]
 
 # Usati solo se il server non annuncia SPECIAL-USE (RFC 6154).
@@ -24,6 +27,8 @@ class ImapBackend:
         self.client = IMAPClient(host, port=port, ssl=True)
         self.client.login(username, password)
         self.username = username
+        # UID che il server si è rifiutato di restituire anche da soli, per cartella.
+        self.skipped: dict[str, list[int]] = {}
 
     def close(self) -> None:
         # La connessione può essere già caduta: chiudere non deve mai fallire.
@@ -43,18 +48,47 @@ class ImapBackend:
                 return lower[candidate.lower()]
         return None
 
-    def scan(self, direction: Direction, since: date) -> list[MessageInfo]:
+    def scan(self, direction: Direction, since: date | None) -> list[MessageInfo]:
         folder = self.folder_for(direction)
         if folder is None:
             return []
         info = self.client.select_folder(folder, readonly=True)
         uidvalidity = int(info[b"UIDVALIDITY"])
-        uids = self.client.search(["SINCE", since])
+        uids = self.client.search(["SINCE", since] if since else ["ALL"])
         result: list[MessageInfo] = []
         for chunk in _chunks(uids, FETCH_BATCH):
-            for uid, data in self.client.fetch(chunk, FETCH_ITEMS).items():
+            for uid, data in self._fetch(folder, chunk, FETCH_ITEMS).items():
                 result.append(_to_message(folder, uid, uidvalidity, direction, data))
         return result
+
+    def fetch_raw(self, folder: str, uids: Sequence[int]) -> Iterator[tuple[int, bytes]]:
+        """Messaggi completi così come sono sul server. BODY.PEEK non tocca il flag \\Seen."""
+        self.client.select_folder(folder, readonly=True)
+        data = self._fetch(folder, list(uids), [b"BODY.PEEK[]"])
+        for uid in uids:
+            raw = data.get(uid, {}).get(b"BODY[]")
+            if raw is not None:
+                yield uid, raw
+
+    def _fetch(self, folder: str, uids: Sequence[int], items: list[bytes]) -> dict:
+        """FETCH tollerante: riprova, poi divide il blocco per isolare il messaggio rotto.
+
+        Alcuni server (Zoho compreso) fanno fallire l'intero UID FETCH se anche un solo
+        messaggio dà problemi, ad esempio perché è stato cancellato nel frattempo.
+        """
+        for attempt in range(RETRIES):
+            try:
+                return self.client.fetch(list(uids), items)
+            except IMAPClient.AbortError:
+                raise  # connessione caduta: dividere il blocco non servirebbe
+            except IMAPClient.Error:
+                if attempt + 1 < RETRIES:
+                    time.sleep(RETRY_DELAY * (attempt + 1))
+        if len(uids) == 1:
+            self.skipped.setdefault(folder, []).append(uids[0])
+            return {}
+        mid = len(uids) // 2
+        return self._fetch(folder, uids[:mid], items) | self._fetch(folder, uids[mid:], items)
 
 
 def _chunks(seq: Sequence[int], size: int) -> Iterator[Sequence[int]]:

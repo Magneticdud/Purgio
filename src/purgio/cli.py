@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import os
 import sys
 from datetime import date
+from pathlib import Path
 
 from purgio import __version__
 from purgio.core.analysis import by_correspondent, human_size, largest
@@ -45,6 +47,16 @@ def get_password(user: str, host: str, save: bool) -> str:
     return password
 
 
+def report_skipped(skipped: dict[str, list[int]]) -> None:
+    for folder, uids in skipped.items():
+        print(
+            f"Attenzione: in {folder} il server non ha restituito {len(uids)} messaggi "
+            f"(UID {', '.join(map(str, uids[:10]))}{'…' if len(uids) > 10 else ''}): "
+            "non sono stati considerati.",
+            file=sys.stderr,
+        )
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     from purgio.core.imap import ImapBackend
 
@@ -61,6 +73,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 messages += backend.scan(Direction.SENT, since)
     finally:
         backend.close()
+    report_skipped(backend.skipped)
 
     total = sum(m.size for m in messages)
     print(f"{len(messages)} messaggi dal {since:%d/%m/%Y}, {human_size(total)} in totale.\n")
@@ -82,22 +95,80 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup(args: argparse.Namespace) -> int:
+    from platformdirs import user_data_path
+
+    from purgio.core.backup import Archive, BackupStats, run_backup, slug
+    from purgio.core.imap import ImapBackend
+
+    root = Path(args.to).expanduser()
+    if not root.is_dir():
+        print(f"La cartella {root} non esiste (la share è montata?).", file=sys.stderr)
+        return 2
+    account = f"{args.user}@{args.host}"
+    # Un indice per ogni coppia account/cartella: se cambi destinazione, Purgio non deve
+    # credere "già salvati" messaggi che stanno altrove.
+    root_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+    index = user_data_path("purgio") / slug(account) / f"index-{root_id}.sqlite3"
+    since = months_ago(args.months) if args.months else None
+    directions = [Direction.RECEIVED] if args.no_sent else [Direction.RECEIVED, Direction.SENT]
+
+    def progress(stats: BackupStats, total: int) -> None:
+        print(
+            f"\r  salvati {stats.saved}/{total}  ({human_size(stats.saved_bytes)})",
+            end="",
+            flush=True,
+        )
+
+    password = get_password(args.user, args.host, args.save_password)
+    backend = ImapBackend(args.host, args.user, password, port=args.port)
+    archive = Archive(root, account, index)
+    try:
+        print(f"Backup di {account} in {root}  (indice: {index})")
+        stats = run_backup(backend, archive, directions, since, args.limit, progress)
+    finally:
+        archive.close()
+        backend.close()
+    report_skipped(backend.skipped)
+    print(
+        f"\nFatto: {stats.saved} nuovi messaggi salvati e verificati "
+        f"({human_size(stats.saved_bytes)}), {stats.already} erano già in archivio."
+    )
+    if stats.missing:
+        print(f"{stats.missing} messaggi non più presenti sul server durante il download.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="purgio", description=__doc__)
     p.add_argument("--version", action="version", version=f"purgio {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    scan = sub.add_parser("scan", help="analizza INBOX e Inviata (sola lettura)")
-    scan.add_argument("--host", required=True, help="es. imap.zoho.eu")
-    scan.add_argument("--port", type=int, default=993)
-    scan.add_argument("--user", required=True, help="indirizzo email / utente IMAP")
-    scan.add_argument("--months", type=int, default=6, help="quanti mesi indietro (default 6)")
-    scan.add_argument("--top", type=int, default=20, help="quante righe per classifica")
-    scan.add_argument("--no-sent", action="store_true", help="non analizzare la posta inviata")
-    scan.add_argument(
+    account = argparse.ArgumentParser(add_help=False)
+    account.add_argument("--host", required=True, help="es. imap.zoho.eu")
+    account.add_argument("--port", type=int, default=993)
+    account.add_argument("--user", required=True, help="indirizzo email / utente IMAP")
+    account.add_argument("--no-sent", action="store_true", help="ignora la posta inviata")
+    account.add_argument(
         "--save-password", action="store_true", help="salva la password nel portachiavi"
     )
+
+    scan = sub.add_parser("scan", parents=[account], help="analizza INBOX e Inviata (sola lettura)")
+    scan.add_argument("--months", type=int, default=6, help="quanti mesi indietro (default 6)")
+    scan.add_argument("--top", type=int, default=20, help="quante righe per classifica")
     scan.set_defaults(func=cmd_scan)
+
+    backup = sub.add_parser(
+        "backup",
+        parents=[account],
+        help="salva INBOX e Inviata come .eml in una cartella (non modifica la casella)",
+    )
+    backup.add_argument("--to", required=True, help="cartella dell'archivio, es. la share del NAS")
+    backup.add_argument(
+        "--months", type=int, default=0, help="solo gli ultimi N mesi (default: tutto)"
+    )
+    backup.add_argument("--limit", type=int, help="al massimo N messaggi (per provare)")
+    backup.set_defaults(func=cmd_backup)
     return p
 
 
