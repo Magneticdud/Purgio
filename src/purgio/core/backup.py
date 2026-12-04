@@ -16,7 +16,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from email import policy
 from email.parser import BytesParser
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS messages (
     size         INTEGER,
     attachments  TEXT,               -- JSON: nomi dei file allegati
     backed_up_at TEXT    NOT NULL,
+    flags        TEXT,               -- JSON: flag IMAP al momento del backup
     UNIQUE (folder, uidvalidity, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);
@@ -64,6 +65,20 @@ CREATE TABLE IF NOT EXISTS moves (
     size         INTEGER,
     moved_at     TEXT    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS moves_run ON moves(run_id);
+-- Registro dei messaggi rimessi a posto (undo dal Cestino o restore dal backup): evita
+-- di riportarli indietro due volte.
+CREATE TABLE IF NOT EXISTS restores (
+    id           INTEGER PRIMARY KEY,
+    run_id       TEXT    NOT NULL,   -- l'esecuzione di undo/restore
+    kind         TEXT    NOT NULL,   -- 'undo' (dal Cestino) o 'restore' (APPEND dal .eml)
+    move_id      INTEGER REFERENCES moves(id),
+    sha256       TEXT,
+    message_id   TEXT,
+    folder       TEXT    NOT NULL,   -- dove è stato rimesso
+    note         TEXT,               -- es. 'già presente': non è servito toccarlo
+    restored_at  TEXT    NOT NULL
+);
 """
 
 
@@ -77,6 +92,33 @@ def slug(text: str) -> str:
     return cleaned or "_"
 
 
+@dataclass(frozen=True)
+class MoveRecord:
+    """Una riga della tabella `moves`: un messaggio spostato da Purgio."""
+
+    id: int
+    run_id: str
+    folder: str
+    uidvalidity: int
+    uid: int
+    message_id: str
+    sha256: str
+    dest: str
+    size: int | None
+    moved_at: str
+
+
+@dataclass
+class RunSummary:
+    run_id: str
+    started: str
+    count: int
+    size: int
+    folders: list[str] = field(default_factory=list)
+    dests: list[str] = field(default_factory=list)
+    restored: int = 0  # quanti sono già stati rimessi a posto (undo o restore)
+
+
 class Archive:
     def __init__(self, root: Path, account: str, index_path: Path) -> None:
         self.root = root
@@ -84,6 +126,7 @@ class Archive:
         index_path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(index_path)
         self.db.executescript(SCHEMA)
+        _migrate(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -148,8 +191,8 @@ class Archive:
             _verify(path, digest)
         self.db.execute(
             """INSERT INTO messages (folder, uidvalidity, uid, sha256, path, message_id,
-                   date, sender, recipients, subject, size, attachments, backed_up_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   date, sender, recipients, subject, size, attachments, backed_up_at, flags)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 msg.folder,
                 msg.uidvalidity,
@@ -164,10 +207,100 @@ class Archive:
                 len(raw),
                 json.dumps(attachment_names(raw), ensure_ascii=False),
                 datetime.now(UTC).isoformat(timespec="seconds"),
+                json.dumps(sorted(msg.flags)),
             ),
         )
         self.db.commit()
         return path
+
+    def moves(self, run_id: str) -> list[MoveRecord]:
+        rows = self.db.execute(
+            """SELECT id, run_id, folder, uidvalidity, uid, coalesce(message_id, ''), sha256,
+                      dest, size, moved_at
+               FROM moves WHERE run_id=? ORDER BY id""",
+            (run_id,),
+        ).fetchall()
+        return [MoveRecord(*r) for r in rows]
+
+    def restored_move_ids(self) -> set[int]:
+        rows = self.db.execute("SELECT move_id FROM restores WHERE move_id IS NOT NULL")
+        return {r[0] for r in rows}
+
+    def restored_copies(self) -> set[tuple[str, str]]:
+        """Coppie (sha256, cartella) già rimesse sul server da Purgio."""
+        rows = self.db.execute("SELECT sha256, folder FROM restores WHERE sha256 IS NOT NULL")
+        return {(r[0], r[1]) for r in rows}
+
+    def record_restore(
+        self,
+        run_id: str,
+        kind: str,
+        folder: str,
+        *,
+        move_id: int | None = None,
+        sha256: str | None = None,
+        message_id: str | None = None,
+        note: str | None = None,
+    ) -> None:
+        self.db.execute(
+            """INSERT INTO restores (run_id, kind, move_id, sha256, message_id, folder, note,
+                   restored_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_id,
+                kind,
+                move_id,
+                sha256,
+                message_id,
+                folder,
+                note,
+                datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
+        )
+        self.db.commit()
+
+    def runs(self) -> list[RunSummary]:
+        """Le esecuzioni di `purgio trash`, dalla più recente."""
+        restored = self.restored_move_ids()
+        runs: dict[str, RunSummary] = {}
+        rows = self.db.execute("SELECT id, run_id, folder, dest, size, moved_at FROM moves")
+        for move_id, run_id, folder, dest, size, moved_at in rows:
+            run = runs.setdefault(run_id, RunSummary(run_id, moved_at, 0, 0))
+            run.started = min(run.started, moved_at)
+            run.count += 1
+            run.size += size or 0
+            if folder not in run.folders:
+                run.folders.append(folder)
+            if dest not in run.dests:
+                run.dests.append(dest)
+            run.restored += move_id in restored
+        return sorted(runs.values(), key=lambda r: (r.started, r.run_id), reverse=True)
+
+    def entry(self, folder: str, uidvalidity: int, uid: int) -> dict | None:
+        """La riga dell'indice di un messaggio salvato, come dizionario."""
+        cur = self.db.execute(
+            "SELECT * FROM messages WHERE folder=? AND uidvalidity=? AND uid=?",
+            (folder, uidvalidity, uid),
+        )
+        return _row_dict(cur)
+
+    def entry_by_path(self, rel: str) -> dict | None:
+        cur = self.db.execute("SELECT * FROM messages WHERE path=? ORDER BY id LIMIT 1", (rel,))
+        return _row_dict(cur)
+
+
+def _row_dict(cur: sqlite3.Cursor) -> dict | None:
+    row = cur.fetchone()
+    if row is None:
+        return None
+    return {d[0]: v for d, v in zip(cur.description, row, strict=True)}
+
+
+def _migrate(db: sqlite3.Connection) -> None:
+    """Aggiunge le colonne nate dopo la creazione di un indice esistente."""
+    columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+    if "flags" not in columns:
+        db.execute("ALTER TABLE messages ADD COLUMN flags TEXT")
+        db.commit()
 
 
 def _write_atomic(path: Path, raw: bytes) -> None:

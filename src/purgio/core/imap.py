@@ -1,16 +1,21 @@
-"""Backend IMAP. In questa fase è solo lettura: le cartelle vengono aperte in readonly."""
+"""Backend IMAP.
+
+Le letture aprono le cartelle in readonly. Le sole scritture sono `move` (Cestino e
+annullamento) e `append` (ripristino dal backup).
+"""
 
 from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import date, datetime
 from email.header import decode_header, make_header
 
 from imapclient import IMAPClient
 from imapclient.response_types import Address, Envelope
 
+from purgio.core.backend import AppendError, FolderError, MoveError
 from purgio.core.models import Direction, MessageInfo
 
 FETCH_BATCH = 500
@@ -23,14 +28,20 @@ TRASH_FALLBACK_NAMES = ("Trash", "Cestino", "Deleted Items", "Deleted Messages",
 SENT_FALLBACK_NAMES = ("Sent", "Sent Items", "Sent Messages", "Inviata", "Posta inviata", "Inviati")
 
 
-class MoveError(RuntimeError):
-    pass
-
-
 class ImapBackend:
-    def __init__(self, host: str, username: str, password: str, port: int = 993) -> None:
-        self.client = IMAPClient(host, port=port, ssl=True)
-        self.client.login(username, password)
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        port: int = 993,
+        *,
+        client: IMAPClient | None = None,
+    ) -> None:
+        if client is None:
+            client = IMAPClient(host, port=port, ssl=True)
+            client.login(username, password)
+        self.client = client
         self.username = username
         # UID che il server si è rifiutato di restituire anche da soli, per cartella.
         self.skipped: dict[str, list[int]] = {}
@@ -108,6 +119,57 @@ class ImapBackend:
             raise MoveError("il server non supporta né MOVE né UIDPLUS")
         still_there = set(self.client.search(["UID", ",".join(map(str, uids))]))
         return [u for u in uids if u not in still_there]
+
+    def find_by_message_id(
+        self, folder: str, message_ids: Iterable[str]
+    ) -> tuple[int, dict[str, list[tuple[int, int]]]]:
+        """UIDVALIDITY di `folder` e, per ogni Message-ID presente, le coppie (uid, dimensione).
+
+        Sola lettura. La ricerca HEADER del server è per sottostringa: il Message-ID viene
+        poi confrontato esattamente con quello dell'ENVELOPE. FolderError se la cartella
+        non si può aprire (es. inesistente).
+        """
+        try:
+            info = self.client.select_folder(folder, readonly=True)
+        except IMAPClient.AbortError:
+            raise  # connessione caduta
+        except IMAPClient.Error as e:
+            raise FolderError(f"cartella {folder} non accessibile: {e}") from e
+        uidvalidity = int(info[b"UIDVALIDITY"])
+        wanted = {m for m in message_ids if m}
+        uids: set[int] = set()
+        for mid in sorted(wanted):
+            try:
+                uids.update(self.client.search(["HEADER", "Message-ID", mid]))
+            except IMAPClient.AbortError:
+                raise  # connessione caduta
+            except UnicodeError:
+                continue  # Message-ID non ASCII: imapclient non lo invia, risulta non trovato
+            except IMAPClient.Error:
+                continue  # ricerca rifiutata dal server: risulta non trovato
+        found: dict[str, list[tuple[int, int]]] = {}
+        if uids:
+            data = self._fetch(folder, sorted(uids), [b"ENVELOPE", b"RFC822.SIZE"])
+            for uid in sorted(data):
+                env = data[uid].get(b"ENVELOPE")
+                mid = _text(env.message_id) if env and env.message_id else ""
+                if mid in wanted:
+                    found.setdefault(mid, []).append((uid, int(data[uid].get(b"RFC822.SIZE", 0))))
+        return uidvalidity, found
+
+    def append(
+        self, folder: str, raw: bytes, flags: Sequence[str] = (), when: datetime | None = None
+    ) -> None:
+        """Aggiunge un messaggio a `folder` con i flag e la data (INTERNALDATE) indicati."""
+        if when is not None and when.tzinfo is None:
+            # imapclient userebbe il fuso di oggi: con l'ora legale sbaglierebbe di un'ora.
+            when = when.astimezone()
+        try:
+            self.client.append(folder, raw, flags=tuple(flags), msg_time=when)
+        except IMAPClient.AbortError:
+            raise
+        except IMAPClient.Error as e:
+            raise AppendError(str(e)) from e
 
     def _fetch(self, folder: str, uids: Sequence[int], items: list[bytes]) -> dict:
         """FETCH tollerante: riprova, poi divide il blocco per isolare il messaggio rotto.
