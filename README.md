@@ -34,8 +34,9 @@ Licenza: [AGPL-3.0-or-later](LICENSE).
    - archiviarli in `Archivio/<ANNO>`;
    - metterlo in **whitelist**: non verrà più proposto;
    - metterlo in **redlist**: i suoi messaggi andranno nel Cestino alla prossima esecuzione;
-   - (in seguito) "archivia sempre", "tieni solo le ultime N", "elimina dopo X giorni",
-     disiscrizione tramite `List-Unsubscribe`.
+   - "tieni solo le ultime N", "elimina dopo X giorni" (già disponibili nel file di
+     configurazione, vedi [Regole](#regole-e-anteprima-purgio-plan));
+   - (in seguito) "archivia sempre", disiscrizione tramite `List-Unsubscribe`.
 5. Le azioni si accumulano in una coda e vengono applicate solo dopo la tua conferma, e
    vengono registrate così da poterle annullare.
 
@@ -49,8 +50,10 @@ In sviluppo. Comandi disponibili:
   lettura: le cartelle vengono aperte in readonly e il flag "letto" non cambia);
 - `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete
   (sola lettura sulla casella);
-- `purgio trash`: sposta nel Cestino i messaggi vecchi e pesanti (questo **modifica** la
-  casella, vedi sotto);
+- `purgio plan`: anteprima di cosa andrebbe nel Cestino secondo le regole, raggruppata per
+  dominio o indirizzo (sola lettura);
+- `purgio trash`: sposta nel Cestino ciò che le regole indicano: i messaggi vecchi e
+  pesanti più la lista rossa (questo **modifica** la casella, vedi sotto);
 - `purgio runs`, `purgio undo`, `purgio restore`: elenco delle esecuzioni di `trash` e
   modi per tornare indietro (vedi sotto).
 
@@ -90,14 +93,72 @@ uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/p
 # stesso comando con --yes per procedere davvero
 ```
 
-- Sceglie i messaggi più pesanti tra quelli più vecchi di N giorni, fino al target.
+- Applica le [regole](#regole-e-anteprima-purgio-plan) del file di configurazione: la
+  regola base sceglie i messaggi più pesanti tra quelli più vecchi di N giorni, fino al
+  target (`--target-gb`); a questi si aggiungono sempre la lista rossa e le scadenze per
+  indirizzo, mentre la lista bianca non viene mai toccata. Senza file valgono 20 MB e 365
+  giorni; `--min-size-mb` e `--older-than-days` vincono sul file.
 - Restano sempre al loro posto i messaggi con la stella e quelli con parole come
-  fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto.
+  fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto
+  (l'elenco si cambia nel file), **anche se sono in lista rossa**.
 - Con `--yes`: prima salva i messaggi nell'archivio, poi **riverifica l'hash di ogni
   copia** e sposta nel Cestino solo quelli verificati. Se l'UIDVALIDITY della cartella è
   cambiato si ferma.
 - Ogni spostamento viene registrato nell'indice locale (tabella `moves`), per poterlo
   annullare.
+
+## Regole e anteprima: `purgio plan`
+
+Di default va nel Cestino ciò che è **scaduto** (regola base); tu indichi le eccezioni
+nella sezione `[rules]` del [file di configurazione](#file-di-configurazione):
+
+```toml
+[rules]
+min_size_mb = 20                 # regola base: almeno 20 MB…
+older_than_days = 365            # …e più vecchi di un anno
+whitelist = ["capo@example.com", "*@cliente.it"]       # «tieni»: mai proposti
+redlist = ["newsletter@negozio.example"]               # nel Cestino alla prossima esecuzione
+add_protected_keywords = ["rogito", "perizia"]         # oltre a fattura, contratto…
+# protected_keywords = ["fattura", "contratto"]        # sostituisce l'elenco predefinito
+
+[rules.delete_after_days]        # elimina dopo X giorni, a prescindere dalla dimensione
+"*@notifiche.example" = 30
+
+[rules.keep_last]                # tieni solo gli ultimi N messaggi di ogni indirizzo
+"report@fornitore.example" = 5
+
+[account.lavoro.rules]           # regole in più per un solo account
+whitelist = ["socio@ditta.it"]
+```
+
+```sh
+uv run purgio plan               # anteprima: si collega in sola lettura
+uv run purgio trash              # stessa scelta, con l'elenco dei messaggi
+uv run purgio trash --yes        # procede davvero (backup verificato, poi Cestino)
+```
+
+- Un indirizzo si scrive per intero (`capo@example.com`) o per dominio (`*@cliente.it`,
+  senza sottodomini). Maiuscole e minuscole non contano. Un refuso (`cliente.it` senza
+  `*@`, chiave sconosciuta) è un errore, non viene ignorato.
+- La regola per l'indirizzo esatto vince su quella del dominio: con `*@cliente.it` in
+  lista bianca e `noreply@cliente.it` in lista rossa, le notifiche vanno nel Cestino e il
+  resto del dominio resta.
+- Lo stesso indirizzo non può stare in due liste nella stessa sezione.
+- Contano il mittente per la posta ricevuta e i destinatari per quella inviata (il tuo
+  indirizzo non conta). Basta **un** destinatario in lista bianca perché il messaggio
+  resti; le altre regole decidono solo se **tutti** i destinatari ne hanno una e tutte
+  dicono di cestinarlo. Se una regola dice "non ancora" (es. `delete_after_days = 730`
+  per un messaggio di un anno), vince anche sulla regola base.
+- `[account.NOME.rules]` completa `[rules]`: numeri e `protected_keywords` sostituiscono
+  quelli globali, liste e tabelle si sommano (per lo stesso indirizzo vince l'account).
+- `plan` raggruppa per **dominio** (domini aziendali) o per **indirizzo** (Gmail, Libero,
+  Outlook e gli altri provider generici), dal gruppo che libera più spazio. Mostra anche
+  quanti messaggi sono protetti e quanti in lista bianca. Non ha `--yes`: non modifica
+  mai nulla.
+- `plan` e `trash` leggono il file **anche** se `--host`, `--user` e `--to` sono tutti
+  dati (per le regole), e un file illeggibile li ferma: una lista bianca ignorata farebbe
+  proporre proprio i messaggi da tenere. Le regole dell'account sono quelle dell'account
+  scelto, o di quello con lo stesso host e utente.
 
 ## Tornare indietro: `purgio runs`, `undo`, `restore`
 
@@ -183,8 +244,8 @@ archive = "/mnt/nas/casa"
   espanso.
 - **La password non va nel file**: resta nel portachiavi (`--save-password`) o in
   `PURGIO_PASSWORD`. Una chiave `password` nel file è rifiutata con un errore.
-- Le sezioni `[rules]` e `[account.NOME.rules]` sono riservate alle regole di pulizia
-  (lista bianca/rossa, scadenze: in arrivo) e per ora vengono ignorate.
+- Le sezioni `[rules]` e `[account.NOME.rules]` contengono le regole di pulizia (vedi
+  [Regole](#regole-e-anteprima-purgio-plan)).
 
 Con il file, gli esempi più sopra si riducono a `purgio backup`, `purgio runs --account casa`.
 
@@ -214,8 +275,8 @@ Struttura:
 
 ```
 src/purgio/
-  core/      backend di posta (IMAP), modelli, analisi, backup, pulizia e ripristino;
-             nessuna dipendenza dalla GUI
+  core/      backend di posta (IMAP), modelli, analisi, backup, regole, pulizia e
+             ripristino; nessuna dipendenza dalla GUI
   cli.py     riga di comando
   gui/       interfaccia PySide6 (da fare)
 ```
@@ -227,7 +288,8 @@ uv run pytest
 ```
 
 I test di integrazione (`tests/test_integration.py`: scan → backup → trash → undo, con e
-senza MOVE, UIDVALIDITY cambiato, messaggio cancellato tra scan e FETCH del backup, restore) girano
+senza MOVE, UIDVALIDITY cambiato, messaggio cancellato tra scan e FETCH del backup, restore,
+regole con lista bianca/rossa e protezioni) girano
 contro un server IMAP vero e **vengono saltati se non risponde**. In CI è un service
 container [GreenMail](https://greenmail-mail-test.github.io/greenmail/). In locale:
 

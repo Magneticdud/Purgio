@@ -35,6 +35,7 @@ from purgio.core.cleanup import Criteria, move_to_trash, select_candidates
 from purgio.core.imap import ImapBackend
 from purgio.core.models import Direction
 from purgio.core.restore import items_for_run, restore_items, undo_run
+from purgio.core.rules import Rules, build_plan
 
 pytestmark = pytest.mark.integration
 
@@ -55,9 +56,9 @@ OLD = datetime(2020, 1, 2, 3, 4, 5).astimezone()
 BODY = "x" * 2000
 
 
-def raw_msg(n: int, subject: str | None = None) -> bytes:
+def raw_msg(n: int, subject: str | None = None, sender: str | None = None) -> bytes:
     return (
-        f"From: Tizio <tizio{n}@example.com>\r\n"
+        f"From: Tizio <{sender or f'tizio{n}@example.com'}>\r\n"
         "To: purgio@localhost\r\n"
         f"Subject: {subject or f'prova {n}'}\r\n"
         f"Message-ID: <it{n}@purgio.test>\r\n"
@@ -332,3 +333,31 @@ def test_restore_from_backup_after_trash_emptied(client, backend, archive):
     (again,) = backend.scan(Direction.RECEIVED, None)
     assert {"\\Answered", "\\Seen"} <= set(again.flags)
     assert again.date.year == 2020  # INTERNALDATE conservata
+
+
+def test_rules_whitelist_redlist_and_protections(client, backend, archive):
+    """Le regole scelgono cosa spostare; lista bianca, stella e parole protette restano."""
+    add(client, "INBOX", raw_msg(1, sender="capo@cliente.example"))  # lista bianca
+    add(client, "INBOX", raw_msg(2, sender="news@shop.example"), when=datetime.now().astimezone())
+    add(client, "INBOX", raw_msg(3, "Il tuo ordine", sender="news@shop.example"))  # protetto
+    add(client, "INBOX", raw_msg(4, sender="news@shop.example"), flags=["\\Flagged"])
+    add(client, "INBOX", raw_msg(5))  # regola base
+    rules = Rules(
+        min_size=1000,
+        older_than_days=30,
+        whitelist=("*@cliente.example",),
+        redlist=("news@shop.example",),
+    )
+    msgs = backend.scan(Direction.RECEIVED, None)
+    plan = build_plan(msgs, rules)
+    assert sorted(m.message_id for m in plan.candidates) == [
+        "<it2@purgio.test>",  # recente, ma in lista rossa
+        "<it5@purgio.test>",
+    ]
+    assert len(plan.kept) == 1 and len(plan.protected) == 2
+
+    backup_messages(backend, archive, plan.candidates)
+    result = move_to_trash(backend, archive, plan.candidates, "Trash", "run1")
+    assert len(result.moved) == 2 and not result.unverified and not result.not_moved
+    assert mids(client, "INBOX") == [f"<it{n}@purgio.test>" for n in (1, 3, 4)]
+    assert mids(client, "Trash") == ["<it2@purgio.test>", "<it5@purgio.test>"]

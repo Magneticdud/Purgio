@@ -150,49 +150,115 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def effective_rules(args: argparse.Namespace):
+    """Le regole del file, con --min-size-mb e --older-than-days che vincono."""
+    from purgio.core.rules import MB, Rules
+
+    rules = getattr(args, "rules", None) or Rules()
+    if args.min_size_mb is not None:
+        rules = replace(rules, min_size=int(args.min_size_mb * MB))
+    if args.older_than_days is not None:
+        rules = replace(rules, older_than_days=args.older_than_days)
+    return rules
+
+
+def scan_for_rules(backend, args: argparse.Namespace) -> list[MessageInfo]:
+    directions = [Direction.RECEIVED] if args.no_sent else [Direction.RECEIVED, Direction.SENT]
+    print("Scansione della casella…")
+    messages = [m for d in directions for m in backend.scan(d, None)]
+    report_skipped(backend.skipped)
+    return messages
+
+
+def print_plan_header(plan, rules) -> None:
+    from purgio.core.rules import MB
+
+    by_rule = [p for p in plan.to_trash if p.by_rule]
+    print(
+        f"\n{len(plan.to_trash)} messaggi → Cestino: {human_size(plan.total)} "
+        f"(regola base: almeno {rules.min_size / MB:g} MB e più vecchi di "
+        f"{rules.older_than_days} giorni; {len(by_rule)} per regole su indirizzi/domini)"
+    )
+
+
+def print_protected_and_kept(plan, show: int) -> None:
+    if plan.protected:
+        print(f"\nProtetti, non verranno toccati: {len(plan.protected)}")
+        for m, reason in plan.protected[:show]:
+            print(f"  {human_size(m.size):>9}  {m.date:%Y-%m-%d}  {reason:<28}  {m.subject[:50]}")
+    if plan.kept:
+        size = sum(m.size for m, _p in plan.kept)
+        patterns = sorted({p for _m, p in plan.kept})
+        shown = ", ".join(patterns[:5]) + (" …" if len(patterns) > 5 else "")
+        print(f"\nIn lista bianca, mai proposti: {len(plan.kept)} ({human_size(size)}): {shown}")
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    """Anteprima delle regole: si collega in sola lettura e non modifica nulla."""
+    from purgio.core.imap import ImapBackend
+    from purgio.core.rules import build_plan, group_plan
+
+    rules = effective_rules(args)
+    target = int(args.target_gb * 1024**3) if args.target_gb else None
+    password = get_password(args.user, args.host, args.save_password)
+    backend = ImapBackend(args.host, args.user, password, port=args.port)
+    try:
+        messages = scan_for_rules(backend, args)
+    finally:
+        backend.close()
+    plan = build_plan(messages, rules, target_bytes=target, own_addresses=[args.user])
+    print_plan_header(plan, rules)
+    groups = group_plan(plan.to_trash, own_addresses=[args.user])
+    for g in groups[: args.top]:
+        reasons = ", ".join(f"{r} ×{n}" for r, n in g.reasons.most_common(3))
+        kind = "dominio" if g.by_domain else "indirizzo"
+        print(
+            f"  {human_size(g.size):>9}  {len(g.items):>5} msg  {kind:<9}  {g.key[:45]:<45}  "
+            f"{reasons}"
+        )
+    if 0 < args.top < len(groups):
+        rest = groups[args.top :]
+        print(f"  … e altri {len(rest)} gruppi ({human_size(sum(g.size for g in rest))})")
+    print_protected_and_kept(plan, args.show)
+    print(
+        "\nSolo anteprima: nessuna modifica fatta. Per applicarla: «purgio trash» "
+        "(anche lui mostra prima l'anteprima, e procede solo con --yes)."
+    )
+    return 0
+
+
 def cmd_trash(args: argparse.Namespace) -> int:
     from purgio.core.backup import backup_messages
-    from purgio.core.cleanup import Criteria, move_to_trash, select_candidates
+    from purgio.core.cleanup import move_to_trash
     from purgio.core.imap import ImapBackend
+    from purgio.core.rules import build_plan
 
     archive = open_archive(args)
     if archive is None:
         return 2
-    criteria = Criteria(
-        min_size=int(args.min_size_mb * 1024 * 1024),
-        older_than_days=args.older_than_days,
-        target_bytes=int(args.target_gb * 1024**3) if args.target_gb else None,
-    )
-    directions = [Direction.RECEIVED] if args.no_sent else [Direction.RECEIVED, Direction.SENT]
+    rules = effective_rules(args)
+    target = int(args.target_gb * 1024**3) if args.target_gb else None
     password = get_password(args.user, args.host, args.save_password)
     backend = ImapBackend(args.host, args.user, password, port=args.port)
     try:
-        print("Scansione della casella…")
-        messages = [m for d in directions for m in backend.scan(d, None)]
-        sel = select_candidates(messages, criteria)
-        report_skipped(backend.skipped)
+        messages = scan_for_rules(backend, args)
+        plan = build_plan(messages, rules, target_bytes=target, own_addresses=[args.user])
+        candidates = plan.candidates
 
-        print(
-            f"\n{len(sel.candidates)} messaggi da almeno {args.min_size_mb:g} MB e più vecchi "
-            f"di {args.older_than_days} giorni → Cestino: {human_size(sel.total)}"
-        )
-        for m in sel.candidates[: args.show]:
+        print_plan_header(plan, rules)
+        for item in plan.to_trash[: args.show]:
+            m = item.message
             arrow = "←" if m.direction is Direction.RECEIVED else "→"
             who = ", ".join(m.correspondents) or "?"
             print(
                 f"  {human_size(m.size):>9}  {m.date:%Y-%m-%d}  {arrow} {who[:35]:<35}  "
-                f"{m.subject[:55]}"
+                f"{m.subject[:45]:<45}  [{item.reason}]"
             )
-        if 0 < args.show < len(sel.candidates):
-            print(f"  … e altri {len(sel.candidates) - args.show}")
-        if sel.protected:
-            print(f"\nProtetti, non verranno toccati: {len(sel.protected)}")
-            for m, reason in sel.protected[: args.show]:
-                print(
-                    f"  {human_size(m.size):>9}  {m.date:%Y-%m-%d}  {reason:<28}  {m.subject[:50]}"
-                )
+        if 0 < args.show < len(candidates):
+            print(f"  … e altri {len(candidates) - args.show}")
+        print_protected_and_kept(plan, args.show)
 
-        if not sel.candidates:
+        if not candidates:
             return 0
         if not args.yes:
             print("\nAnteprima: nessuna modifica fatta. Per procedere ripeti con --yes.")
@@ -204,7 +270,7 @@ def cmd_trash(args: argparse.Namespace) -> int:
             return 1
 
         print(f"\n1/2 Backup e verifica in {archive.root}")
-        stats = backup_messages(backend, archive, sel.candidates, progress=backup_progress)
+        stats = backup_messages(backend, archive, candidates, progress=backup_progress)
         print(f"\n    {stats.saved} salvati ora, {stats.already} erano già in archivio.")
 
         print(f"2/2 Spostamento in «{trash}»")
@@ -217,7 +283,7 @@ def cmd_trash(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-        res = move_to_trash(backend, archive, sel.candidates, trash, run_id, progress)
+        res = move_to_trash(backend, archive, candidates, trash, run_id, progress)
     finally:
         archive.close()
         backend.close()
@@ -401,6 +467,20 @@ def add_account_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--user", help="indirizzo email / utente IMAP")
 
 
+def add_rule_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--min-size-mb",
+        type=float,
+        help="regola base: dimensione minima (default: min_size_mb nel file, altrimenti 20)",
+    )
+    p.add_argument(
+        "--older-than-days",
+        type=int,
+        help="regola base: età minima (default: older_than_days nel file, altrimenti 365)",
+    )
+    p.add_argument("--target-gb", type=float, help="regola base: fermati dopo aver liberato N GB")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="purgio", description=__doc__)
     p.add_argument("--version", action="version", version=f"purgio {__version__}")
@@ -433,15 +513,23 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--limit", type=int, help="al massimo N messaggi (per provare)")
     backup.set_defaults(func=cmd_backup)
 
+    plan = sub.add_parser(
+        "plan",
+        parents=[account],
+        help="anteprima delle regole, raggruppata per dominio/indirizzo (sola lettura)",
+    )
+    add_rule_options(plan)
+    plan.add_argument("--top", type=int, default=30, help="quanti gruppi mostrare")
+    plan.add_argument("--show", type=int, default=10, help="righe per i protetti")
+    plan.set_defaults(func=cmd_plan)
+
     trash = sub.add_parser(
         "trash",
         parents=[account],
         help="sposta nel Cestino i messaggi vecchi e pesanti, dopo averli salvati",
     )
     trash.add_argument("--to", help=TO_HELP)
-    trash.add_argument("--min-size-mb", type=float, default=20, help="default 20")
-    trash.add_argument("--older-than-days", type=int, default=365, help="default 365")
-    trash.add_argument("--target-gb", type=float, help="fermati dopo aver liberato N GB")
+    add_rule_options(trash)
     trash.add_argument("--show", type=int, default=30, help="righe di anteprima")
     trash.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
     trash.set_defaults(func=cmd_trash)
@@ -490,7 +578,10 @@ def apply_config(args: argparse.Namespace) -> None:
     for opt, key in (("to", "archive"), ("port", "port")):
         if hasattr(args, opt):
             cli[key] = getattr(args, opt)
-    out = resolve(cli, args.account, args.config)
+    with_rules = args.func in (cmd_plan, cmd_trash)
+    out = resolve(cli, args.account, args.config, with_rules=with_rules)
+    if with_rules:
+        args.rules = out["rules"]
     for opt, key in (("host", "host"), ("user", "user"), ("to", "archive"), ("port", "port")):
         if key in out:
             setattr(args, opt, out[key])

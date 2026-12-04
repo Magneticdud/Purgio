@@ -12,20 +12,47 @@ Esempio::
 
 La password non va MAI nel file: resta nel portachiavi di sistema (o in PURGIO_PASSWORD).
 
-Spazio riservato alle regole di pulizia (vedi issue #5): ``[rules]`` globale e
-``[account.NOME.rules]`` per account. Per ora sono accettate ma ignorate.
+Regole di pulizia (usate da ``purgio plan`` e ``purgio trash``): ``[rules]`` vale per
+tutti gli account, ``[account.NOME.rules]`` la completa per un account::
+
+    [rules]
+    min_size_mb = 20                # regola base: almeno 20 MB…
+    older_than_days = 365           # …e più vecchio di un anno
+    whitelist = ["capo@example.com", "*@cliente.it"]     # mai proposti
+    redlist = ["newsletter@negozio.example"]             # subito nel Cestino
+    add_protected_keywords = ["rogito"]                  # oltre a fattura, contratto…
+    # protected_keywords = [...]    # sostituisce l'elenco predefinito
+
+    [rules.delete_after_days]
+    "*@notifiche.example" = 30
+
+    [rules.keep_last]
+    "report@fornitore.example" = 5
 """
 
 from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from purgio.core.cleanup import DEFAULT_PROTECTED_KEYWORDS
+from purgio.core.rules import MB, Rules, normalize_pattern
 
 CONFIG_ENV = "PURGIO_CONFIG"
 TOP_LEVEL_KEYS = {"default_account", "account", "rules"}
 ACCOUNT_KEYS = {"host", "user", "port", "archive", "rules"}
+RULE_LIST_KEYS = ("whitelist", "redlist")
+RULE_TABLE_KEYS = ("delete_after_days", "keep_last")
+RULE_KEYS = {
+    "min_size_mb",
+    "older_than_days",
+    "protected_keywords",
+    "add_protected_keywords",
+    *RULE_LIST_KEYS,
+    *RULE_TABLE_KEYS,
+}
 
 
 class ConfigError(Exception):
@@ -39,6 +66,8 @@ class Account:
     user: str | None = None
     port: int | None = None
     archive: str | None = None
+    # regole proprie dell'account, già validate (vedi parse_rules); si sommano a [rules]
+    rules: dict = field(default_factory=dict, compare=False)
 
 
 def default_config_path() -> Path:
@@ -52,6 +81,12 @@ def default_config_path() -> Path:
 
 def load_accounts(path: Path) -> tuple[dict[str, Account], str | None]:
     """Legge il file: (account per nome, nome dell'account predefinito esplicito o None)."""
+    accounts, default, _rules = load_config(path)
+    return accounts, default
+
+
+def load_config(path: Path) -> tuple[dict[str, Account], str | None, dict]:
+    """Come load_accounts, più le regole globali ([rules]) già validate."""
     try:
         with path.open("rb") as f:
             data = tomllib.load(f)
@@ -100,12 +135,115 @@ def load_accounts(path: Path) -> tuple[dict[str, Account], str | None]:
             if not archive_path.is_absolute():
                 archive_path = path.parent / archive_path
             archive = str(archive_path)
-        accounts[name] = Account(name, raw.get("host"), raw.get("user"), port, archive)
+        rules = parse_rules(raw.get("rules", {}), f"{path}: [account.{name}.rules]")
+        accounts[name] = Account(name, raw.get("host"), raw.get("user"), port, archive, rules)
 
     default = data.get("default_account")
     if default is not None and not isinstance(default, str):
         raise ConfigError(f"{path}: default_account deve essere una stringa")
-    return accounts, default
+    return accounts, default, parse_rules(data.get("rules", {}), f"{path}: [rules]")
+
+
+def _number(where: str, key: str, value: object, minimum: int, integer: bool) -> int | float:
+    ok = int if integer else (int, float)
+    if isinstance(value, bool) or not isinstance(value, ok):
+        kind = "un numero intero" if integer else "un numero"
+        raise ConfigError(f"{where} {key} deve essere {kind}")
+    if value < minimum:
+        raise ConfigError(f"{where} {key} deve essere almeno {minimum}: {value}")
+    return value
+
+
+def _strings(where: str, key: str, value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"{where} {key} deve essere un elenco di stringhe")
+    return value
+
+
+def _pattern(where: str, key: str, pattern: str) -> str:
+    try:
+        return normalize_pattern(pattern)
+    except ValueError as e:
+        raise ConfigError(f"{where} {key}: {e}") from e
+
+
+def parse_rules(raw: object, where: str) -> dict:
+    """Valida una tabella di regole; restituisce solo le chiavi presenti, normalizzate."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} deve essere una tabella")
+    bad = set(raw) - RULE_KEYS
+    if bad:
+        raise ConfigError(f"{where} chiavi sconosciute: {', '.join(sorted(bad))}")
+    out: dict = {}
+    if "min_size_mb" in raw:
+        out["min_size_mb"] = _number(where, "min_size_mb", raw["min_size_mb"], 0, False)
+    if "older_than_days" in raw:
+        out["older_than_days"] = _number(where, "older_than_days", raw["older_than_days"], 0, True)
+    for key in ("protected_keywords", "add_protected_keywords"):
+        if key in raw:
+            words = [w.strip() for w in _strings(where, key, raw[key])]
+            if not all(words):
+                raise ConfigError(f"{where} {key}: parola vuota")
+            out[key] = words
+    for key in RULE_LIST_KEYS:
+        if key in raw:
+            out[key] = [_pattern(where, key, p) for p in _strings(where, key, raw[key])]
+    for key in RULE_TABLE_KEYS:
+        if key not in raw:
+            continue
+        table = raw[key]
+        if not isinstance(table, dict):
+            raise ConfigError(f'{where} {key} deve essere una tabella ("indirizzo" = numero)')
+        out[key] = {
+            _pattern(where, key, p): _number(where, f"{key} «{p}»", n, 1, True)
+            for p, n in table.items()
+        }
+    seen: dict[str, str] = {}
+    for key in (*RULE_LIST_KEYS, *RULE_TABLE_KEYS):
+        for p in out.get(key, ()):
+            if seen.setdefault(p, key) != key:
+                raise ConfigError(f"{where} «{p}» è sia in {seen[p]} sia in {key}")
+    return out
+
+
+def build_rules(global_rules: dict, account_rules: dict, where: str = "") -> Rules:
+    """Regole globali completate da quelle dell'account.
+
+    I numeri e ``protected_keywords`` dell'account sostituiscono quelli globali; gli
+    elenchi (lista bianca/rossa, parole aggiunte) e le tabelle si sommano, e per lo stesso
+    indirizzo vince l'account. Un indirizzo spostato dall'account in un'altra lista lascia
+    quella globale.
+    """
+    merged = {**global_rules, **account_rules}
+    keywords = list(merged.get("protected_keywords", DEFAULT_PROTECTED_KEYWORDS))
+    for rules in (global_rules, account_rules):
+        keywords += [w for w in rules.get("add_protected_keywords", []) if w not in keywords]
+
+    # per pattern, la categoria dell'account vince su quella globale
+    owner: dict[str, tuple[str, int | None]] = {}
+    for rules in (global_rules, account_rules):
+        for key in RULE_LIST_KEYS:
+            for p in rules.get(key, ()):
+                owner[p] = (key, None)
+        for key in RULE_TABLE_KEYS:
+            for p, n in rules.get(key, {}).items():
+                owner[p] = (key, n)
+
+    def of(key: str) -> list[tuple[str, int | None]]:
+        return [(p, n) for p, (k, n) in owner.items() if k == key]
+
+    try:
+        return Rules(
+            min_size=int(merged.get("min_size_mb", 20) * MB),
+            older_than_days=merged.get("older_than_days", 365),
+            keywords=tuple(keywords),
+            whitelist=tuple(p for p, _ in of("whitelist")),
+            redlist=tuple(p for p, _ in of("redlist")),
+            delete_after_days={p: n for p, n in of("delete_after_days")},
+            keep_last={p: n for p, n in of("keep_last")},
+        )
+    except ValueError as e:  # già validato in parse_rules: qui non dovrebbe capitare
+        raise ConfigError(f"{where}: {e}") from e
 
 
 def pick_account(
@@ -135,21 +273,31 @@ def pick_account(
 
 
 def resolve(
-    cli: dict[str, object], requested: str | None, config_path: Path | None
+    cli: dict[str, object],
+    requested: str | None,
+    config_path: Path | None,
+    with_rules: bool = False,
 ) -> dict[str, object]:
     """Valori finali per host/user/port/archive: la riga di comando vince sul file.
 
     ``cli`` contiene i valori passati da riga di comando (None se assenti). Il file viene
     letto solo se serve: se tutto è già dato e nessun --account è richiesto, non si tocca.
+
+    Con ``with_rules`` (plan, trash) il file viene letto anche se la riga di comando è
+    completa, e ``out["rules"]`` contiene le regole: una lista bianca ignorata per un file
+    rotto farebbe proporre proprio i messaggi da tenere, quindi qui un file illeggibile è
+    sempre un errore. Senza file valgono le regole predefinite.
     """
     explicit_path = config_path is not None
     path = config_path or default_config_path()
     needed = [k for k in ("host", "user", "archive") if k in cli]
     complete = all(cli.get(k) for k in needed)
     out = dict(cli)
-    if complete and requested is None:
+    if complete and requested is None and not (with_rules and path.is_file()):
         if explicit_path and not path.is_file():
             raise ConfigError(f"File di configurazione non trovato: {path}")
+        if with_rules:
+            out["rules"] = Rules()
         return _finish(out)
     if not path.is_file():
         if requested is not None or explicit_path:
@@ -159,8 +307,16 @@ def resolve(
             f"Mancano {_flags(missing)}: "
             f"passali da riga di comando oppure crea {path} (vedi README)"
         )
-    accounts, default = load_accounts(path)
+    accounts, default, global_rules = load_config(path)
+    if complete and requested is None:
+        # qui si arriva solo per le regole: l'account serve solo a trovare le sue
+        acc = _account_for_rules(accounts, default, out)
+        account_rules = acc.rules if acc else {}
+        out["rules"] = build_rules(global_rules, account_rules, str(path))
+        return _finish(out)
     acc = pick_account(accounts, default, requested, path)
+    if with_rules:
+        out["rules"] = build_rules(global_rules, acc.rules, str(path))
     for key in ("host", "user", "port", "archive"):
         if key in out and out[key] is None:
             out[key] = getattr(acc, key)
@@ -170,6 +326,28 @@ def resolve(
             f"Account «{acc.name}»: mancano {_flags(missing)} (né in {path} né da riga di comando)"
         )
     return _finish(out)
+
+
+def _account_for_rules(
+    accounts: dict[str, Account], default: str | None, cli: dict[str, object]
+) -> Account | None:
+    """Account le cui regole valgono quando host/utente arrivano tutti da riga di comando.
+
+    Quello con lo stesso host e utente; altrimenti il predefinito o l'unico; altrimenti
+    nessuno (valgono solo le regole globali).
+    """
+    same = [
+        a
+        for a in accounts.values()
+        if a.host == cli.get("host") and (a.user or "").lower() == str(cli.get("user")).lower()
+    ]
+    if len(same) == 1:
+        return same[0]
+    if default is not None and default in accounts:
+        return accounts[default]
+    if len(accounts) == 1:
+        return next(iter(accounts.values()))
+    return None
 
 
 def _flags(keys: list[str]) -> str:
