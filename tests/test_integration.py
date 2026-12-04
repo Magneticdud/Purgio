@@ -13,16 +13,21 @@ PURGIO_TEST_IMAP_HOST (127.0.0.1), PURGIO_TEST_IMAP_PORT (3143), PURGIO_TEST_IMA
 (purgio), PURGIO_TEST_IMAP_PASSWORD (secret), PURGIO_TEST_IMAP_SSL (0: 1 per IMAPS),
 PURGIO_TEST_IMAP_REQUIRED (0: con 1 il server mancante fa fallire i test invece di saltarli).
 Il server deve avere la casella di prova: i test SVUOTANO INBOX, Sent e Trash.
+Protezioni: un host non di loopback viene rifiutato salvo PURGIO_TEST_IMAP_ALLOW_REMOTE=1, e
+se una cartella contiene messaggi il cui Message-ID non finisce in `@purgio.test` (cioè non
+creati da questi test) la fixture fallisce senza cancellare niente.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from datetime import datetime, timedelta
 
 import pytest
 from imapclient import IMAPClient
 
+from purgio.core import imap as imap_module
 from purgio.core.backend import MoveError
 from purgio.core.backup import Archive, backup_messages
 from purgio.core.cleanup import Criteria, move_to_trash, select_candidates
@@ -41,6 +46,9 @@ SSL = os.environ.get("PURGIO_TEST_IMAP_SSL", "0") not in ("0", "", "false", "no"
 # In CI il server c'è sempre: se non risponde il test deve fallire, non essere saltato.
 REQUIRED = os.environ.get("PURGIO_TEST_IMAP_REQUIRED", "0") not in ("0", "", "false", "no")
 
+ALLOW_REMOTE = os.environ.get("PURGIO_TEST_IMAP_ALLOW_REMOTE", "0") not in ("0", "", "false", "no")
+TEST_DOMAIN = "@purgio.test"
+
 FOLDERS = ("INBOX", "Sent", "Trash")
 OLD = datetime(2020, 1, 2, 3, 4, 5).astimezone()
 BODY = "x" * 2000
@@ -57,6 +65,15 @@ def raw_msg(n: int, subject: str | None = None) -> bytes:
     ).encode()
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _connect() -> IMAPClient:
     client = IMAPClient(HOST, port=PORT, ssl=SSL, timeout=15)
     client.login(USER, PASSWORD)
@@ -71,8 +88,36 @@ def _empty(client: IMAPClient, folder: str) -> None:
         client.expunge()
 
 
+def _check_only_test_messages(client: IMAPClient, folder: str) -> None:
+    """Fallisce se la cartella contiene qualcosa che non è stato creato dai test."""
+    client.select_folder(folder, readonly=True)
+    uids = client.search(["ALL"])
+    data = client.fetch(uids, [b"ENVELOPE"]) if uids else {}
+    foreign = []
+    for uid, d in data.items():
+        mid = d[b"ENVELOPE"].message_id
+        if not (mid or b"").decode(errors="replace").endswith(f"{TEST_DOMAIN}>"):
+            foreign.append((uid, mid))
+    if foreign:
+        pytest.fail(
+            f"la cartella {folder!r} contiene messaggi non creati dai test "
+            f"(Message-ID senza {TEST_DOMAIN}): {foreign[:3]}. Non la svuoto."
+        )
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    """Le attese di _fetch tra un tentativo e l'altro non servono ai test."""
+    monkeypatch.setattr(imap_module, "RETRY_DELAY", 0)
+
+
 @pytest.fixture
 def client():
+    if not _is_loopback(HOST) and not ALLOW_REMOTE:
+        pytest.fail(
+            f"host {HOST!r} non di loopback: i test svuotano INBOX, Sent e Trash. "
+            "Per usarlo davvero imposta PURGIO_TEST_IMAP_ALLOW_REMOTE=1."
+        )
     try:
         c = _connect()
     except Exception as e:  # noqa: BLE001 - qualunque problema di rete/login: niente server
@@ -80,6 +125,9 @@ def client():
             pytest.fail(f"server IMAP di prova richiesto ma non raggiungibile: {e}")
         pytest.skip(f"server IMAP di prova non raggiungibile ({HOST}:{PORT}): {e}")
     existing = {name for _f, _d, name in c.list_folders()}
+    for folder in FOLDERS:
+        if folder in existing:
+            _check_only_test_messages(c, folder)
     for folder in FOLDERS:
         if folder not in existing:
             c.create_folder(folder)
@@ -121,6 +169,21 @@ def mids(client: IMAPClient, folder: str) -> list[str]:
     return sorted(d[b"ENVELOPE"].message_id.decode() for d in data.values())
 
 
+def flags_of(client: IMAPClient, folder: str) -> list[tuple[bytes, ...]]:
+    """FLAGS di tutti i messaggi, come li vede il server."""
+    client.select_folder(folder, readonly=True)
+    return sorted(tuple(f) for f in client.get_flags(client.search(["ALL"])).values())
+
+
+def require(client: IMAPClient, cap: str) -> None:
+    """Capability mancante: in CI (REQUIRED) è un fallimento, altrimenti si salta."""
+    if client.has_capability(cap):
+        return
+    if REQUIRED:
+        pytest.fail(f"il server di prova non annuncia {cap}")
+    pytest.skip(f"il server non annuncia {cap}")
+
+
 def trash_all(backend, archive, run_id="run1"):
     msgs = backend.scan(Direction.RECEIVED, None)
     backup_messages(backend, archive, msgs)
@@ -141,21 +204,30 @@ def test_scan_reads_metadata_without_marking_seen(client, backend):
     assert first.size >= len(BODY)
     assert first.sender == "tizio1@example.com"
     assert first.date.year == 2020
-    assert all(not m.seen for m in received)  # readonly: nessun \Seen
+    assert all(not m.seen for m in received)
     assert backend.scan(Direction.RECEIVED, OLD.date() + timedelta(days=10)) == []
     assert backend.trash_folder() == "Trash"
 
 
 @pytest.mark.parametrize("hidden", [(), ("MOVE",)], ids=["nativo", "copy+uid-expunge"])
 def test_scan_backup_trash_undo(client, backend, archive, hidden):
+    if hidden:
+        require(client, "UIDPLUS")  # il ripiego COPY + UID EXPUNGE ne ha bisogno
+    else:
+        require(client, "MOVE")  # la variante nativa deve usare davvero MOVE
     hide_capabilities(client, *hidden)
-    if not client.has_capability("MOVE") and not client.has_capability("UIDPLUS"):
-        pytest.skip("il server non ha né MOVE né UIDPLUS")
+    if not hidden:
+        assert client.has_capability("MOVE")
     for n in (1, 2, 3):
         add(client, "INBOX", raw_msg(n))
     add(client, "INBOX", raw_msg(4, "Fattura 4"))  # protetto dal filtro sull'oggetto
 
-    msgs, sel, result = trash_all(backend, archive)
+    msgs = backend.scan(Direction.RECEIVED, None)
+    backup_messages(backend, archive, msgs)
+    # il backup scarica i corpi con BODY.PEEK: sul server nessun \\Seen
+    assert all(b"\\Seen" not in f for f in flags_of(client, "INBOX"))
+    sel = select_candidates(msgs, Criteria(min_size=1000, older_than_days=30))
+    result = move_to_trash(backend, archive, sel.candidates, "Trash", "run1")
     assert len(msgs) == 4
     assert len(sel.candidates) == 3 and len(sel.protected) == 1
     assert len(result.moved) == 3 and not result.unverified and not result.not_moved
@@ -187,15 +259,38 @@ def test_trash_refused_without_move_and_uidplus(client, backend, archive):
 
 
 def test_uidvalidity_mismatch_moves_nothing(client, backend):
-    add(client, "INBOX", raw_msg(1))
-    (m,) = backend.scan(Direction.RECEIVED, None)
-    with pytest.raises(MoveError, match="UIDVALIDITY"):
-        backend.move("INBOX", m.uidvalidity + 1, [m.uid], "Trash")
-    assert mids(client, "INBOX") == ["<it1@purgio.test>"]
-    assert mids(client, "Trash") == []
+    """Cartella cancellata e ricreata dopo la scansione: l'UIDVALIDITY cambia, non si sposta nulla.
+
+    Si ricrea davvero una cartella dedicata. Se il server dovesse restituire lo stesso
+    UIDVALIDITY (il protocollo non lo esclude per un nome riusato) si ripiega su un valore
+    diverso inventato, così il confronto di Purgio viene comunque provato.
+    """
+    folder = "PurgioUV"
+    client.create_folder(folder)
+    try:
+        add(client, folder, raw_msg(1))
+        old = client.select_folder(folder, readonly=True)[b"UIDVALIDITY"]
+        uid = client.search(["ALL"])[0]
+        client.delete_folder(folder)
+        client.create_folder(folder)
+        add(client, folder, raw_msg(1))
+        new = client.select_folder(folder, readonly=True)[b"UIDVALIDITY"]
+        stale = old if new != old else new + 1  # vecchio valore (o, se uguale, uno inventato)
+        with pytest.raises(MoveError, match="UIDVALIDITY"):
+            backend.move(folder, stale, [uid], "Trash")
+        assert mids(client, folder) == ["<it1@purgio.test>"]
+        assert mids(client, "Trash") == []
+    finally:
+        client.delete_folder(folder)
 
 
-def test_message_deleted_between_scan_and_fetch(client, backend, archive):
+def test_message_deleted_between_scan_and_backup_fetch(client, backend, archive):
+    """Messaggio cancellato dopo la scansione e prima del FETCH del backup.
+
+    Non riproduce il caso Zoho (intero UID FETCH che fallisce con un UID sparito): la
+    divisione del blocco è coperta da tests/test_analysis.py. Qui si verifica che il
+    messaggio sparito venga contato come mancante e mai spostato senza copia.
+    """
     for n in (1, 2, 3):
         add(client, "INBOX", raw_msg(n))
     msgs = backend.scan(Direction.RECEIVED, None)

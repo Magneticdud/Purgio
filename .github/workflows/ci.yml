@@ -35,8 +35,14 @@ jobs:
       - run: uv run ruff format --check
       - name: Aspetta GreenMail
         run: |
+          # aspetta il saluto IMAP, non solo la connect TCP (il proxy di Docker accetta subito)
           for i in $(seq 1 60); do
-            (echo > /dev/tcp/127.0.0.1/3143) 2>/dev/null && exit 0
+            if exec 3<>/dev/tcp/127.0.0.1/3143 2>/dev/null; then
+              line=""
+              read -r -t 3 line <&3 || true
+              exec 3<&- 3>&-
+              [[ "$line" == "* OK"* ]] && exit 0
+            fi
             sleep 1
           done
           echo "GreenMail non risponde su 3143" >&2
