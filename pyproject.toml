@@ -37,3 +37,6 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: richiede un server IMAP vero (GreenMail); saltato se non raggiungibile",
+]
