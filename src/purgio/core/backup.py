@@ -50,6 +50,20 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);
 CREATE INDEX IF NOT EXISTS messages_message_id ON messages(message_id);
+-- Registro di ogni spostamento fatto da Purgio: serve per annullare e per sapere
+-- che fine ha fatto un messaggio.
+CREATE TABLE IF NOT EXISTS moves (
+    id           INTEGER PRIMARY KEY,
+    run_id       TEXT    NOT NULL,
+    folder       TEXT    NOT NULL,
+    uidvalidity  INTEGER NOT NULL,
+    uid          INTEGER NOT NULL,
+    message_id   TEXT,
+    sha256       TEXT    NOT NULL,
+    dest         TEXT    NOT NULL,
+    size         INTEGER,
+    moved_at     TEXT    NOT NULL
+);
 """
 
 
@@ -80,6 +94,39 @@ class Archive:
             (msg.folder, msg.uidvalidity, msg.uid),
         ).fetchone()
         return row is not None
+
+    def verified(self, msg: MessageInfo) -> str | None:
+        """SHA-256 della copia in archivio se esiste e coincide ancora, altrimenti None."""
+        row = self.db.execute(
+            "SELECT sha256, path FROM messages WHERE folder=? AND uidvalidity=? AND uid=?",
+            (msg.folder, msg.uidvalidity, msg.uid),
+        ).fetchone()
+        if row is None:
+            return None
+        digest, rel = row
+        try:
+            _verify(self.root / rel, digest)
+        except (OSError, BackupError):
+            return None
+        return digest
+
+    def record_move(self, run_id: str, msg: MessageInfo, digest: str, dest: str) -> None:
+        self.db.execute(
+            """INSERT INTO moves (run_id, folder, uidvalidity, uid, message_id, sha256,
+                   dest, size, moved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_id,
+                msg.folder,
+                msg.uidvalidity,
+                msg.uid,
+                msg.message_id,
+                digest,
+                dest,
+                msg.size,
+                datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
+        )
+        self.db.commit()
 
     def target_path(self, msg: MessageInfo, digest: str) -> Path:
         d = msg.date
@@ -184,15 +231,27 @@ def run_backup(
     limit: int | None = None,
     progress: Callable[[BackupStats, int], None] | None = None,
 ) -> BackupStats:
+    """Scansiona le cartelle e salva tutto ciò che non è ancora in archivio."""
+    messages = [m for d in directions for m in backend.scan(d, since)]
+    return backup_messages(backend, archive, messages, limit, progress)
+
+
+def backup_messages(
+    backend: MailBackend,
+    archive: Archive,
+    messages: Iterable[MessageInfo],
+    limit: int | None = None,
+    progress: Callable[[BackupStats, int], None] | None = None,
+) -> BackupStats:
+    """Salva i messaggi indicati (già scansionati) che non sono ancora in archivio."""
     stats = BackupStats()
     todo: list[MessageInfo] = []
-    for direction in directions:
-        for m in backend.scan(direction, since):
-            stats.scanned += 1
-            if archive.has(m):
-                stats.already += 1
-            else:
-                todo.append(m)
+    for m in messages:
+        stats.scanned += 1
+        if archive.has(m):
+            stats.already += 1
+        else:
+            todo.append(m)
     todo.sort(key=lambda m: (m.folder, m.date))
     if limit is not None:
         todo = todo[:limit]

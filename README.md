@@ -47,7 +47,9 @@ In sviluppo. Oggi ci sono due comandi, **entrambi in sola lettura** sulla casell
 cartelle vengono aperte in modalità readonly e il flag "letto" non cambia):
 
 - `purgio scan`: classifica dei messaggi e dei corrispondenti più ingombranti;
-- `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete.
+- `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete;
+- `purgio trash`: sposta nel Cestino i messaggi vecchi e pesanti (questo **modifica** la
+  casella, vedi sotto).
 
 ## Backup
 
@@ -76,7 +78,25 @@ uv run purgio backup --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/
 La cartella di destinazione deve essere già montata (ad esempio una share SMB o NFS del
 NAS in `/etc/fstab` o con un automount).
 
-## Installazione (sviluppo)
+## Liberare spazio: `purgio trash`
+
+```sh
+# anteprima: non tocca nulla
+uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/posta \
+    --min-size-mb 10 --older-than-days 90 --target-gb 2
+# stesso comando con --yes per procedere davvero
+```
+
+- Sceglie i messaggi più pesanti tra quelli più vecchi di N giorni, fino al target.
+- Restano sempre al loro posto i messaggi con la stella e quelli con parole come
+  fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto.
+- Con `--yes`: prima salva i messaggi nell'archivio, poi **riverifica l'hash di ogni
+  copia** e sposta nel Cestino solo quelli verificati. Se l'UIDVALIDITY della cartella è
+  cambiato si ferma.
+- Ogni spostamento viene registrato nell'indice locale (tabella `moves`), per poterlo
+  annullare.
+
+
 
 Serve [uv](https://docs.astral.sh/uv/).
 

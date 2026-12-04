@@ -7,7 +7,7 @@ import getpass
 import hashlib
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from purgio import __version__
@@ -95,37 +95,46 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_backup(args: argparse.Namespace) -> int:
+def open_archive(args: argparse.Namespace):
+    """Archivio sulla cartella --to, oppure None (con messaggio) se non è raggiungibile."""
     from platformdirs import user_data_path
 
-    from purgio.core.backup import Archive, BackupStats, run_backup, slug
-    from purgio.core.imap import ImapBackend
+    from purgio.core.backup import Archive, slug
 
     root = Path(args.to).expanduser()
     if not root.is_dir():
         print(f"La cartella {root} non esiste (la share è montata?).", file=sys.stderr)
-        return 2
+        return None
     account = f"{args.user}@{args.host}"
     # Un indice per ogni coppia account/cartella: se cambi destinazione, Purgio non deve
     # credere "già salvati" messaggi che stanno altrove.
     root_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
     index = user_data_path("purgio") / slug(account) / f"index-{root_id}.sqlite3"
+    return Archive(root, account, index)
+
+
+def backup_progress(stats, total: int) -> None:
+    print(
+        f"\r  salvati {stats.saved}/{total}  ({human_size(stats.saved_bytes)})",
+        end="",
+        flush=True,
+    )
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    from purgio.core.backup import run_backup
+    from purgio.core.imap import ImapBackend
+
+    archive = open_archive(args)
+    if archive is None:
+        return 2
     since = months_ago(args.months) if args.months else None
     directions = [Direction.RECEIVED] if args.no_sent else [Direction.RECEIVED, Direction.SENT]
-
-    def progress(stats: BackupStats, total: int) -> None:
-        print(
-            f"\r  salvati {stats.saved}/{total}  ({human_size(stats.saved_bytes)})",
-            end="",
-            flush=True,
-        )
-
     password = get_password(args.user, args.host, args.save_password)
     backend = ImapBackend(args.host, args.user, password, port=args.port)
-    archive = Archive(root, account, index)
     try:
-        print(f"Backup di {account} in {root}  (indice: {index})")
-        stats = run_backup(backend, archive, directions, since, args.limit, progress)
+        print(f"Backup in {archive.root}")
+        stats = run_backup(backend, archive, directions, since, args.limit, backup_progress)
     finally:
         archive.close()
         backend.close()
@@ -136,6 +145,91 @@ def cmd_backup(args: argparse.Namespace) -> int:
     )
     if stats.missing:
         print(f"{stats.missing} messaggi non più presenti sul server durante il download.")
+    return 0
+
+
+def cmd_trash(args: argparse.Namespace) -> int:
+    from purgio.core.backup import backup_messages
+    from purgio.core.cleanup import Criteria, move_to_trash, select_candidates
+    from purgio.core.imap import ImapBackend
+
+    archive = open_archive(args)
+    if archive is None:
+        return 2
+    criteria = Criteria(
+        min_size=int(args.min_size_mb * 1024 * 1024),
+        older_than_days=args.older_than_days,
+        target_bytes=int(args.target_gb * 1024**3) if args.target_gb else None,
+    )
+    directions = [Direction.RECEIVED] if args.no_sent else [Direction.RECEIVED, Direction.SENT]
+    password = get_password(args.user, args.host, args.save_password)
+    backend = ImapBackend(args.host, args.user, password, port=args.port)
+    try:
+        print("Scansione della casella…")
+        messages = [m for d in directions for m in backend.scan(d, None)]
+        sel = select_candidates(messages, criteria)
+        report_skipped(backend.skipped)
+
+        print(
+            f"\n{len(sel.candidates)} messaggi da almeno {args.min_size_mb:g} MB e più vecchi "
+            f"di {args.older_than_days} giorni → Cestino: {human_size(sel.total)}"
+        )
+        for m in sel.candidates[: args.show]:
+            arrow = "←" if m.direction is Direction.RECEIVED else "→"
+            who = ", ".join(m.correspondents) or "?"
+            print(
+                f"  {human_size(m.size):>9}  {m.date:%Y-%m-%d}  {arrow} {who[:35]:<35}  "
+                f"{m.subject[:55]}"
+            )
+        if 0 < args.show < len(sel.candidates):
+            print(f"  … e altri {len(sel.candidates) - args.show}")
+        if sel.protected:
+            print(f"\nProtetti, non verranno toccati: {len(sel.protected)}")
+            for m, reason in sel.protected[: args.show]:
+                print(
+                    f"  {human_size(m.size):>9}  {m.date:%Y-%m-%d}  {reason:<28}  {m.subject[:50]}"
+                )
+
+        if not sel.candidates:
+            return 0
+        if not args.yes:
+            print("\nAnteprima: nessuna modifica fatta. Per procedere ripeti con --yes.")
+            return 0
+
+        trash = backend.trash_folder()
+        if trash is None:
+            print("Cestino non trovato sul server: non sposto nulla.", file=sys.stderr)
+            return 1
+
+        print(f"\n1/2 Backup e verifica in {archive.root}")
+        stats = backup_messages(backend, archive, sel.candidates, progress=backup_progress)
+        print(f"\n    {stats.saved} salvati ora, {stats.already} erano già in archivio.")
+
+        print(f"2/2 Spostamento in «{trash}»")
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+        def progress(res, total: int) -> None:
+            print(
+                f"\r    spostati {len(res.moved)}/{total}  ({human_size(res.moved_bytes)})",
+                end="",
+                flush=True,
+            )
+
+        res = move_to_trash(backend, archive, sel.candidates, trash, run_id, progress)
+    finally:
+        archive.close()
+        backend.close()
+
+    print(
+        f"\n\nFatto: {len(res.moved)} messaggi nel Cestino, {human_size(res.moved_bytes)} "
+        f"liberati (esecuzione {run_id})."
+    )
+    if res.unverified:
+        print(
+            f"{len(res.unverified)} lasciati al loro posto: copia nel backup assente o non valida."
+        )
+    if res.not_moved:
+        print(f"{len(res.not_moved)} non spostati dal server.")
     return 0
 
 
@@ -169,6 +263,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backup.add_argument("--limit", type=int, help="al massimo N messaggi (per provare)")
     backup.set_defaults(func=cmd_backup)
+
+    trash = sub.add_parser(
+        "trash",
+        parents=[account],
+        help="sposta nel Cestino i messaggi vecchi e pesanti, dopo averli salvati",
+    )
+    trash.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    trash.add_argument("--min-size-mb", type=float, default=20, help="default 20")
+    trash.add_argument("--older-than-days", type=int, default=365, help="default 365")
+    trash.add_argument("--target-gb", type=float, help="fermati dopo aver liberato N GB")
+    trash.add_argument("--show", type=int, default=30, help="righe di anteprima")
+    trash.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
+    trash.set_defaults(func=cmd_trash)
     return p
 
 

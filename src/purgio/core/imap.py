@@ -19,7 +19,12 @@ RETRY_DELAY = 2.0  # secondi
 FETCH_ITEMS = [b"ENVELOPE", b"RFC822.SIZE", b"INTERNALDATE", b"FLAGS"]
 
 # Usati solo se il server non annuncia SPECIAL-USE (RFC 6154).
+TRASH_FALLBACK_NAMES = ("Trash", "Cestino", "Deleted Items", "Deleted Messages", "Bin")
 SENT_FALLBACK_NAMES = ("Sent", "Sent Items", "Sent Messages", "Inviata", "Posta inviata", "Inviati")
+
+
+class MoveError(RuntimeError):
+    pass
 
 
 class ImapBackend:
@@ -69,6 +74,40 @@ class ImapBackend:
             raw = data.get(uid, {}).get(b"BODY[]")
             if raw is not None:
                 yield uid, raw
+
+    def trash_folder(self) -> str | None:
+        found = self.client.find_special_folder(b"\\Trash")
+        if found:
+            return found
+        names = {name.lower(): name for _f, _d, name in self.client.list_folders()}
+        for candidate in TRASH_FALLBACK_NAMES:
+            if candidate.lower() in names:
+                return names[candidate.lower()]
+        return None
+
+    def move(self, folder: str, uidvalidity: int, uids: Sequence[int], dest: str) -> list[int]:
+        """Sposta i messaggi in `dest`. Restituisce gli UID che non sono più in `folder`.
+
+        Si rifiuta di agire se l'UIDVALIDITY è cambiato dalla scansione: vorrebbe dire
+        che gli UID non indicano più gli stessi messaggi.
+        """
+        if not uids:
+            return []
+        info = self.client.select_folder(folder, readonly=False)
+        if int(info[b"UIDVALIDITY"]) != uidvalidity:
+            raise MoveError(f"UIDVALIDITY di {folder} cambiato: rifai la scansione")
+        uids = list(uids)
+        if self.client.has_capability("MOVE"):
+            self.client.move(uids, dest)
+        elif self.client.has_capability("UIDPLUS"):
+            self.client.copy(uids, dest)
+            self.client.delete_messages(uids)
+            self.client.uid_expunge(uids)
+        else:
+            # Senza UIDPLUS un EXPUNGE cancellerebbe anche messaggi non nostri marcati \Deleted.
+            raise MoveError("il server non supporta né MOVE né UIDPLUS")
+        still_there = set(self.client.search(["UID", ",".join(map(str, uids))]))
+        return [u for u in uids if u not in still_there]
 
     def _fetch(self, folder: str, uids: Sequence[int], items: list[bytes]) -> dict:
         """FETCH tollerante: riprova, poi divide il blocco per isolare il messaggio rotto.
