@@ -37,7 +37,8 @@ jobs:
         run: |
           # aspetta il saluto IMAP, non solo la connect TCP (il proxy di Docker accetta subito)
           for i in $(seq 1 60); do
-            if exec 3<>/dev/tcp/127.0.0.1/3143 2>/dev/null; then
+            # il raggruppamento limita il 2>/dev/null al solo tentativo, non al resto dello step
+            if { exec 3<>/dev/tcp/127.0.0.1/3143; } 2>/dev/null; then
               line=""
               read -r -t 3 line <&3 || true
               exec 3<&- 3>&-
@@ -45,7 +46,7 @@ jobs:
             fi
             sleep 1
           done
-          echo "GreenMail non risponde su 3143" >&2
+          echo "::error::GreenMail non risponde su 3143 (nessun saluto * OK)"
           exit 1
       - run: uv run pytest -rs
         env:
