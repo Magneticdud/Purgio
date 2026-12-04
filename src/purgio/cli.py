@@ -1,4 +1,4 @@
-"""Riga di comando. Per ora solo `purgio scan`, che non modifica nulla."""
+"""Purgio: libera spazio nella casella di posta IMAP, con backup e possibilità di annullare."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import os
 import sys
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -233,6 +234,160 @@ def cmd_trash(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_runs(args: argparse.Namespace) -> int:
+    archive = open_archive(args)
+    if archive is None:
+        return 2
+    try:
+        runs = archive.runs()
+    finally:
+        archive.close()
+    if not runs:
+        print("Nessuna esecuzione di «purgio trash» registrata in questo archivio.")
+        return 0
+    print(f"{'esecuzione':<17}  {'data (UTC)':<19}  {'messaggi':>8}  {'liberati':>9}  stato")
+    for r in runs:
+        if r.restored == 0:
+            state = "nel Cestino"
+        elif r.restored >= r.count:
+            state = "annullata"
+        else:
+            state = f"annullata in parte ({r.restored}/{r.count})"
+        print(
+            f"{r.run_id:<17}  {r.started[:19].replace('T', ' '):<19}  {r.count:>8}  "
+            f"{human_size(r.size):>9}  {state}  [{', '.join(r.folders)} → {', '.join(r.dests)}]"
+        )
+    return 0
+
+
+def journal_id(kind: str) -> str:
+    return f"{kind}-{datetime.now():%Y%m%d-%H%M%S}"
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    from purgio.core.imap import ImapBackend
+    from purgio.core.restore import split_moves, undo_run
+
+    archive = open_archive(args)
+    if archive is None:
+        return 2
+    try:
+        pending, done = split_moves(archive, args.run_id)
+        if not pending and not done:
+            print(f"Esecuzione {args.run_id} non trovata (vedi «purgio runs»).", file=sys.stderr)
+            return 1
+        size = sum(m.size or 0 for m in pending)
+        print(
+            f"Esecuzione {args.run_id}: {len(pending)} messaggi da riportare dal Cestino "
+            f"({human_size(size)}), {len(done)} già rimessi a posto."
+        )
+        for m in pending[: args.show]:
+            print(f"  {human_size(m.size or 0):>9}  {m.dest} → {m.folder}  {m.message_id[:60]}")
+        if 0 < args.show < len(pending):
+            print(f"  … e altri {len(pending) - args.show}")
+        if not pending:
+            return 0
+        if not args.yes:
+            print("\nAnteprima: nessuna modifica fatta. Per procedere ripeti con --yes.")
+            return 0
+
+        password = get_password(args.user, args.host, args.save_password)
+        backend = ImapBackend(args.host, args.user, password, port=args.port)
+        try:
+
+            def progress(res, total: int) -> None:
+                print(f"\r  riportati {len(res.restored)}/{total}", end="", flush=True)
+
+            res = undo_run(backend, archive, args.run_id, journal_id("undo"), progress)
+        finally:
+            backend.close()
+    finally:
+        archive.close()
+
+    print(
+        f"\n\nFatto: {len(res.restored)} messaggi riportati nella cartella d'origine "
+        f"({human_size(res.restored_bytes)})."
+    )
+    if res.already_there:
+        print(f"{len(res.already_there)} erano già nella cartella d'origine: lasciati stare.")
+    if res.not_moved:
+        print(f"{len(res.not_moved)} non spostati dal server.")
+    if res.not_found:
+        print(
+            f"{len(res.not_found)} non trovati nel Cestino (svuotato?). Si possono ricaricare "
+            f"dal backup con: purgio restore --run {args.run_id} …"
+        )
+    if res.error:
+        print(
+            f"Interrotto: {res.error}. Rilancia «purgio undo», oppure ricarica dal backup con "
+            f"«purgio restore --run {args.run_id}».",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from purgio.core.imap import ImapBackend
+    from purgio.core.restore import items_for_files, items_for_run, restore_items
+
+    if bool(args.run) == bool(args.files):
+        print("Indica un'esecuzione con --run oppure uno o più file .eml.", file=sys.stderr)
+        return 2
+    archive = open_archive(args)
+    if archive is None:
+        return 2
+    try:
+        if args.run:
+            items, run_problems = items_for_run(archive, args.run)
+            if not items and not run_problems:
+                print(f"Esecuzione {args.run} non trovata (vedi «purgio runs»).", file=sys.stderr)
+                return 1
+            if args.folder:
+                items = [replace(it, folder=args.folder) for it in items]
+            problems = [(m.message_id or f"UID {m.uid}", why) for m, why in run_problems]
+        else:
+            items, file_problems = items_for_files(
+                archive, [Path(f) for f in args.files], args.folder
+            )
+            problems = [(str(path), why) for path, why in file_problems]
+
+        print(f"{len(items)} messaggi da ricaricare dal backup con APPEND:")
+        for it in items[: args.show]:
+            print(f"  {human_size(it.size):>9}  → {it.folder:<12}  {it.path.name}")
+        if 0 < args.show < len(items):
+            print(f"  … e altri {len(items) - args.show}")
+        for what, why in problems:
+            print(f"Saltato {what}: {why}", file=sys.stderr)
+        if not items:
+            return 1 if problems else 0
+        if not args.yes:
+            print("\nAnteprima: nessuna modifica fatta. Per procedere ripeti con --yes.")
+            return 0
+
+        password = get_password(args.user, args.host, args.save_password)
+        backend = ImapBackend(args.host, args.user, password, port=args.port)
+        try:
+
+            def progress(res, total: int) -> None:
+                print(f"\r  ricaricati {len(res.restored)}/{total}", end="", flush=True)
+
+            res = restore_items(backend, archive, items, journal_id("restore"), progress)
+        finally:
+            backend.close()
+    finally:
+        archive.close()
+
+    print(f"\n\nFatto: {len(res.restored)} messaggi ricaricati ({human_size(res.restored_bytes)}).")
+    if res.already_there:
+        print(f"{len(res.already_there)} erano già nella cartella: non aggiunti di nuovo.")
+    if res.already_restored:
+        print(f"{len(res.already_restored)} già rimessi a posto in precedenza: saltati.")
+    for it, why in res.invalid:
+        print(f"Non ricaricato {it.path}: {why}", file=sys.stderr)
+    return 1 if res.invalid else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="purgio", description=__doc__)
     p.add_argument("--version", action="version", version=f"purgio {__version__}")
@@ -276,6 +431,42 @@ def build_parser() -> argparse.ArgumentParser:
     trash.add_argument("--show", type=int, default=30, help="righe di anteprima")
     trash.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
     trash.set_defaults(func=cmd_trash)
+
+    runs = sub.add_parser(
+        "runs", help="elenca le esecuzioni di «trash» (solo indice locale, non si collega)"
+    )
+    runs.add_argument("--host", required=True, help="es. imap.zoho.eu")
+    runs.add_argument("--user", required=True, help="indirizzo email / utente IMAP")
+    runs.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    runs.set_defaults(func=cmd_runs)
+
+    undo = sub.add_parser(
+        "undo",
+        parents=[account],
+        help="riporta dal Cestino alla cartella d'origine i messaggi di un'esecuzione",
+    )
+    undo.add_argument("run_id", help="l'esecuzione da annullare (vedi «purgio runs»)")
+    undo.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    undo.add_argument("--show", type=int, default=30, help="righe di anteprima")
+    undo.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
+    undo.set_defaults(func=cmd_undo)
+
+    restore = sub.add_parser(
+        "restore",
+        parents=[account],
+        help="ricarica sulla casella dei .eml dell'archivio (APPEND, con data e flag)",
+    )
+    restore.add_argument("files", nargs="*", help="file .eml dell'archivio da ricaricare")
+    restore.add_argument("--run", help="ricarica tutti i messaggi di un'esecuzione di «trash»")
+    restore.add_argument(
+        "--folder", help="cartella di destinazione (default: quella d'origine del messaggio)"
+    )
+    restore.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    restore.add_argument("--show", type=int, default=30, help="righe di anteprima")
+    restore.add_argument(
+        "--yes", action="store_true", help="procedi davvero (senza: solo anteprima)"
+    )
+    restore.set_defaults(func=cmd_restore)
     return p
 
 

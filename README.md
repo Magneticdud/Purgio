@@ -43,13 +43,16 @@ Le regole sono salvate solo in locale.
 
 ## Stato
 
-In sviluppo. Oggi ci sono due comandi, **entrambi in sola lettura** sulla casella (le
-cartelle vengono aperte in modalità readonly e il flag "letto" non cambia):
+In sviluppo. Comandi disponibili:
 
-- `purgio scan`: classifica dei messaggi e dei corrispondenti più ingombranti;
-- `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete;
+- `purgio scan`: classifica dei messaggi e dei corrispondenti più ingombranti (sola
+  lettura: le cartelle vengono aperte in readonly e il flag "letto" non cambia);
+- `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete
+  (sola lettura sulla casella);
 - `purgio trash`: sposta nel Cestino i messaggi vecchi e pesanti (questo **modifica** la
-  casella, vedi sotto).
+  casella, vedi sotto);
+- `purgio runs`, `purgio undo`, `purgio restore`: elenco delle esecuzioni di `trash` e
+  modi per tornare indietro (vedi sotto).
 
 ## Backup
 
@@ -96,6 +99,39 @@ uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/p
 - Ogni spostamento viene registrato nell'indice locale (tabella `moves`), per poterlo
   annullare.
 
+## Tornare indietro: `purgio runs`, `undo`, `restore`
+
+```sh
+# elenco delle esecuzioni di «trash»: data, messaggi, spazio liberato, se annullata
+uv run purgio runs --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/posta
+
+# riporta dal Cestino alle cartelle d'origine i messaggi di un'esecuzione
+uv run purgio undo 20261204-101500 --host imappro.zoho.eu --user tu@example.com \
+    --to /mnt/nas/posta          # anteprima; aggiungi --yes per procedere
+
+# il Cestino è già stato svuotato: ricarica i messaggi dal backup
+uv run purgio restore --run 20261204-101500 --host … --user … --to /mnt/nas/posta --yes
+# oppure singoli file dell'archivio (con --folder anche .eml fuori dall'indice)
+uv run purgio restore /mnt/nas/posta/…/2024-05-06_070809_ab12….eml --host … --user … \
+    --to /mnt/nas/posta --yes
+```
+
+- `runs` legge solo l'indice locale e non si collega al server.
+- `undo` cerca ogni messaggio nel Cestino per **Message-ID e dimensione** e lo sposta
+  con lo stesso percorso di `trash`: MOVE, oppure COPY + `UID EXPUNGE` se il server ha
+  UIDPLUS, controllo dell'UIDVALIDITY del Cestino (se cambia tra la ricerca e lo
+  spostamento si ferma: basta rilanciarlo). Se il server non ha né MOVE né UIDPLUS non
+  tocca nulla e suggerisce `restore`. I messaggi senza Message-ID o non più nel Cestino
+  vengono segnalati: si recuperano con `restore --run`.
+- `restore` rimette i `.eml` con APPEND, conservando la data di ricezione (INTERNALDATE)
+  e i flag (letto, risposto, stella…). Prima riverifica lo SHA-256 del file. I flag
+  vengono salvati nell'indice solo dai backup fatti con questa versione in poi: i
+  messaggi salvati prima tornano senza flag (cioè non letti).
+- **Niente duplicati**: un messaggio già presente nella cartella di destinazione (stesso
+  Message-ID) non viene aggiunto di nuovo, e ciò che è già stato rimesso a posto da un
+  `undo` o `restore` precedente (tabella `restores` dell'indice) viene saltato.
+- Anche `undo` e `restore` senza `--yes` mostrano solo un'anteprima.
+
 
 
 Serve [uv](https://docs.astral.sh/uv/).
@@ -133,7 +169,8 @@ Struttura:
 
 ```
 src/purgio/
-  core/      backend di posta (IMAP), modelli, analisi, backup; nessuna dipendenza dalla GUI
+  core/      backend di posta (IMAP), modelli, analisi, backup, pulizia e ripristino;
+             nessuna dipendenza dalla GUI
   cli.py     riga di comando
   gui/       interfaccia PySide6 (da fare)
 ```
