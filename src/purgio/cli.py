@@ -170,12 +170,13 @@ def scan_for_rules(backend, args: argparse.Namespace) -> list[MessageInfo]:
     return messages
 
 
-def print_plan_header(plan, rules) -> None:
+def print_plan_header(plan, rules, source: str | None) -> None:
     from purgio.core.rules import MB
 
     by_rule = [p for p in plan.to_trash if p.by_rule]
+    print(f"\nRegole: {source or 'predefinite'}")
     print(
-        f"\n{len(plan.to_trash)} messaggi → Cestino: {human_size(plan.total)} "
+        f"{len(plan.to_trash)} messaggi → Cestino: {human_size(plan.total)} "
         f"(regola base: almeno {rules.min_size / MB:g} MB e più vecchi di "
         f"{rules.older_than_days} giorni; {len(by_rule)} per regole su indirizzi/domini)"
     )
@@ -207,7 +208,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     finally:
         backend.close()
     plan = build_plan(messages, rules, target_bytes=target, own_addresses=[args.user])
-    print_plan_header(plan, rules)
+    print_plan_header(plan, rules, getattr(args, "rules_source", None))
     groups = group_plan(plan.to_trash, own_addresses=[args.user])
     for g in groups[: args.top]:
         reasons = ", ".join(f"{r} ×{n}" for r, n in g.reasons.most_common(3))
@@ -245,7 +246,7 @@ def cmd_trash(args: argparse.Namespace) -> int:
         plan = build_plan(messages, rules, target_bytes=target, own_addresses=[args.user])
         candidates = plan.candidates
 
-        print_plan_header(plan, rules)
+        print_plan_header(plan, rules, getattr(args, "rules_source", None))
         for item in plan.to_trash[: args.show]:
             m = item.message
             arrow = "←" if m.direction is Direction.RECEIVED else "→"
@@ -467,6 +468,19 @@ def add_account_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--user", help="indirizzo email / utente IMAP")
 
 
+def days(value: str) -> int:
+    """Giorni da riga di comando, negli stessi limiti del file (0-36500)."""
+    from purgio.config import MAX_DAYS
+
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"«{value}» non è un numero intero di giorni") from None
+    if not 0 <= n <= MAX_DAYS:
+        raise argparse.ArgumentTypeError(f"giorni fuori intervallo (0-{MAX_DAYS}): {n}")
+    return n
+
+
 def add_rule_options(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--min-size-mb",
@@ -475,10 +489,15 @@ def add_rule_options(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--older-than-days",
-        type=int,
+        type=days,
         help="regola base: età minima (default: older_than_days nel file, altrimenti 365)",
     )
-    p.add_argument("--target-gb", type=float, help="regola base: fermati dopo aver liberato N GB")
+    p.add_argument(
+        "--target-gb",
+        type=float,
+        help="limita solo la regola base: fermati dopo aver liberato N GB coi più pesanti "
+        "(lista rossa e scadenze per indirizzo si applicano comunque e contano nel totale)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -582,6 +601,7 @@ def apply_config(args: argparse.Namespace) -> None:
     out = resolve(cli, args.account, args.config, with_rules=with_rules)
     if with_rules:
         args.rules = out["rules"]
+        args.rules_source = out.get("rules_source")
     for opt, key in (("host", "host"), ("user", "user"), ("to", "archive"), ("port", "port")):
         if key in out:
             setattr(args, opt, out[key])

@@ -27,6 +27,8 @@ class MessageInfo:
     recipients: tuple[str, ...] = ()
     flags: frozenset[str] = field(default_factory=frozenset)
     message_id: str = ""
+    # tutti gli indirizzi del From (di solito uno solo; ``sender`` è il primo)
+    senders: tuple[str, ...] = ()
 
     @property
     def flagged(self) -> bool:
@@ -40,5 +42,7 @@ class MessageInfo:
     def correspondents(self) -> tuple[str, ...]:
         """Gli indirizzi "dall'altra parte": mittente se ricevuta, destinatari se inviata."""
         if self.direction is Direction.RECEIVED:
+            if self.senders:
+                return self.senders
             return (self.sender,) if self.sender else ()
         return self.recipients

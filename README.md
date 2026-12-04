@@ -95,9 +95,12 @@ uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/p
 
 - Applica le [regole](#regole-e-anteprima-purgio-plan) del file di configurazione: la
   regola base sceglie i messaggi più pesanti tra quelli più vecchi di N giorni, fino al
-  target (`--target-gb`); a questi si aggiungono sempre la lista rossa e le scadenze per
-  indirizzo, mentre la lista bianca non viene mai toccata. Senza file valgono 20 MB e 365
-  giorni; `--min-size-mb` e `--older-than-days` vincono sul file.
+  target (`--target-gb`, che limita **solo** la regola base); a questi si aggiungono
+  sempre la lista rossa e le scadenze per indirizzo, che contano nel totale, mentre la
+  lista bianca non viene mai toccata. Senza file valgono 20 MB e 365 giorni;
+  `--min-size-mb` e `--older-than-days` vincono sul file. La prima riga dell'anteprima
+  dice quali regole sta usando (`Regole: [rules] + account «lavoro»`, oppure `solo
+  [rules]`).
 - Restano sempre al loro posto i messaggi con la stella e quelli con parole come
   fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto
   (l'elenco si cambia nel file), **anche se sono in lista rossa**.
@@ -125,6 +128,7 @@ add_protected_keywords = ["rogito", "perizia"]         # oltre a fattura, contra
 "*@notifiche.example" = 30
 
 [rules.keep_last]                # tieni solo gli ultimi N messaggi di ogni indirizzo
+                                 # (N ricevuti da lui e, a parte, N inviati a lui)
 "report@fornitore.example" = 5
 
 [account.lavoro.rules]           # regole in più per un solo account
@@ -144,25 +148,43 @@ uv run purgio trash --yes        # procede davvero (backup verificato, poi Cesti
   lista bianca e `noreply@cliente.it` in lista rossa, le notifiche vanno nel Cestino e il
   resto del dominio resta.
 - Lo stesso indirizzo non può stare in due liste nella stessa sezione.
-- Contano il mittente per la posta ricevuta e i destinatari per quella inviata (il tuo
-  indirizzo non conta). Basta **un** destinatario in lista bianca perché il messaggio
-  resti; le altre regole decidono solo se **tutti** i destinatari ne hanno una e tutte
-  dicono di cestinarlo. Se una regola dice "non ancora" (es. `delete_after_days = 730`
-  per un messaggio di un anno), vince anche sulla regola base.
+- I giorni (`older_than_days`, `delete_after_days`, `--older-than-days`) sono al massimo
+  36500 (cento anni): un valore più grande è un errore.
+- Le parole protette si cercano come parole intere, senza badare alle maiuscole; possono
+  anche cominciare o finire con un simbolo (`c++`, `#urgente`, `(riservato)`, `€`).
+- `keep_last` conta per indirizzo e **a parte per ricevuti e inviati**: con
+  `"report@fornitore.example" = 5` restano gli ultimi 5 report ricevuti e le ultime 5
+  risposte inviate. Così qualche risposta recente non fa cestinare tutta la posta
+  ricevuta. Su `*@dominio` conta per ogni singolo indirizzo del dominio.
+- Contano il mittente per la posta ricevuta (tutti gli indirizzi del From, se sono più
+  d'uno) e i destinatari per quella inviata (il tuo indirizzo non conta). Basta **un**
+  corrispondente in lista bianca perché il messaggio resti; le altre regole decidono solo
+  se **tutti** i corrispondenti ne hanno una e tutte dicono di cestinarlo. Se una regola
+  dice "non ancora" (es. `delete_after_days = 730` per un messaggio di un anno), vince
+  anche sulla regola base.
 - `[account.NOME.rules]` completa `[rules]`: numeri e `protected_keywords` sostituiscono
   quelli globali, liste e tabelle si sommano. Per lo stesso indirizzo vince l'account,
   anche se lo sposta in un'altra lista (es. dalla lista bianca globale alla sua lista
   rossa). `protected_keywords` vuoto è rifiutato: la stella resterebbe l'unica protezione.
 - `plan` raggruppa per **dominio** (domini aziendali) o per **indirizzo** (Gmail, Libero,
-  Outlook e gli altri provider generici), dal gruppo che libera più spazio. Mostra anche
-  quanti messaggi sono protetti e quanti in lista bianca. Non ha `--yes`: non modifica
-  mai nulla.
+  Outlook e gli altri provider generici), dal gruppo che libera più spazio. Un messaggio
+  inviato a più persone va nel gruppo del primo destinatario aziendale (To, poi Cc), non
+  in quello di un Gmail in copia. Mostra anche quanti messaggi sono protetti e quanti in
+  lista bianca. Non ha `--yes`: non modifica mai nulla.
 - `plan` e `trash` leggono il file **anche** se `--host`, `--user` e `--to` sono tutti
   dati (per le regole), e un file illeggibile li ferma: una lista bianca ignorata farebbe
-  proporre proprio i messaggi da tenere. Valgono le regole dell'account scelto (con
-  `--account`, `default_account` o perché è l'unico); se host, utente e archivio sono tutti
-  da riga di comando, quelle dell'account con lo stesso host e utente, altrimenti solo
-  `[rules]`.
+  proporre proprio i messaggi da tenere.
+- Le regole di un account valgono **solo sulla sua casella**, cioè con il suo host e il
+  suo utente (senza badare a maiuscole, spazi e al punto finale dell'host):
+  - con `--account NOME` basta lo stesso utente (l'host può essere un alias, es.
+    `imap.zoho.eu` per `imappro.zoho.eu`); un `--user` diverso è un errore;
+  - senza `--account`, se la casella è quella dell'account predefinito (o dell'unico)
+    valgono le sue regole; altrimenti quelle dell'account del file con lo stesso host e
+    utente; se non c'è, solo `[rules]`. Così `--user altro@ditta.it` non si porta dietro
+    la lista rossa dell'account predefinito;
+  - non c'è mai un ripiego silenzioso: se l'utente è quello di un account con regole ma
+    l'host è scritto diversamente, oppure se due account hanno la stessa casella e
+    regole, Purgio si ferma e dice cosa fare (di solito aggiungere `--account`).
 
 ## Tornare indietro: `purgio runs`, `undo`, `restore`
 
@@ -243,7 +265,9 @@ archive = "/mnt/nas/casa"
   account del file; con più account e nessun predefinito Purgio si ferma e chiede quale.
 - Le opzioni da riga di comando **vincono sempre** sul file (`--account lavoro --to /altra`
   usa host e utente di «lavoro» ma l'archivio indicato). Se `--host`, `--user` e `--to`
-  sono tutte date, il file non viene nemmeno letto.
+  sono tutte date, il file non viene nemmeno letto, tranne da `plan` e `trash` che ci
+  cercano le regole (se trovano l'account di quella casella e manca `--port`, usano la
+  sua porta).
 - Un `archive` relativo vale rispetto alla cartella del file di configurazione; `~` è
   espanso.
 - **La password non va nel file**: resta nel portachiavi (`--save-password`) o in

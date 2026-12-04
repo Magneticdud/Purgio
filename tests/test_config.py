@@ -300,3 +300,82 @@ def test_relative_archive_is_relative_to_config_file(tmp_path, monkeypatch):
     assert accounts["x"].archive == str(sub / "posta")
     accounts, _ = load_accounts(write(sub, '[account.x]\narchive = "/abs/posta"\n'))
     assert accounts["x"].archive == "/abs/posta"
+
+
+# --- quali regole valgono per quale casella (review della PR #27) ---
+
+LAVORO_RULES = """
+[account.lavoro]
+host = "imappro.zoho.eu"
+user = "io@ditta.it"
+archive = "/mnt/nas/posta"
+port = 1993
+
+[account.lavoro.rules]
+whitelist = ["capo@cliente.it"]
+redlist = ["fornitore@x.it"]
+"""
+
+
+def test_default_account_rules_not_applied_to_another_mailbox(tmp_path):
+    """--user di un'altra casella: la lista rossa di «lavoro» non deve seguirla."""
+    cli_vals = dict(EMPTY, user="altro@ditta.it", archive="/nas")
+    out = resolve(cli_vals, None, write(tmp_path, LAVORO_RULES), with_rules=True)
+    assert out["host"] == "imappro.zoho.eu"  # host e porta vengono comunque dall'account
+    assert out["rules"].redlist == () and out["rules"].whitelist == ()
+    assert out["rules_source"].startswith("solo [rules]")
+    assert "altro@ditta.it" in out["rules_source"]
+
+
+def test_explicit_account_with_another_user_is_an_error(tmp_path):
+    cli_vals = dict(EMPTY, user="altro@ditta.it")
+    with pytest.raises(ConfigError, match="altra casella"):
+        resolve(cli_vals, "lavoro", write(tmp_path, LAVORO_RULES), with_rules=True)
+
+
+def test_explicit_account_with_host_alias_keeps_its_rules(tmp_path):
+    cli_vals = dict(EMPTY, host="imap.zoho.eu")
+    out = resolve(cli_vals, "lavoro", write(tmp_path, LAVORO_RULES), with_rules=True)
+    assert out["rules"].whitelist == ("capo@cliente.it",)
+    assert out["rules_source"] == "[rules] + account «lavoro»"
+
+
+@pytest.mark.parametrize("requested_host", ["imap.zoho.eu", None])
+def test_host_alias_does_not_silently_drop_account_whitelist(tmp_path, requested_host):
+    full = {"host": "imap.zoho.eu", "user": "io@ditta.it", "archive": "/nas", "port": None}
+    if requested_host is None:  # stessa cosa con CLI parziale e account implicito
+        full = dict(EMPTY, host="imap.zoho.eu")
+    with pytest.raises(ConfigError, match="--account lavoro"):
+        resolve(full, None, write(tmp_path, LAVORO_RULES), with_rules=True)
+
+
+def test_complete_cli_match_is_normalized_and_uses_account_port(tmp_path):
+    full = {"host": " IMAPPRO.zoho.eu. ", "user": " Io@Ditta.IT", "archive": "/nas", "port": None}
+    out = resolve(full, None, write(tmp_path, LAVORO_RULES), with_rules=True)
+    assert out["rules"].whitelist == ("capo@cliente.it",)
+    assert out["port"] == 1993
+
+
+def test_duplicate_accounts_for_same_mailbox_are_ambiguous(tmp_path):
+    dup = LAVORO_RULES + '\n[account.copia]\nhost = "imappro.zoho.eu"\nuser = "IO@ditta.it"\n'
+    full = {"host": "imappro.zoho.eu", "user": "io@ditta.it", "archive": "/nas", "port": None}
+    with pytest.raises(ConfigError, match="lavoro, copia|copia, lavoro"):
+        resolve(full, None, write(tmp_path, dup), with_rules=True)
+
+
+def test_rules_source_without_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("PURGIO_CONFIG", str(tmp_path / "no.toml"))
+    full = {"host": "h", "user": "u", "archive": "/a", "port": None}
+    assert "predefinite" in resolve(full, None, None, with_rules=True)["rules_source"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[rules]\nolder_than_days = 1000000\n",
+        '[rules.delete_after_days]\n"a@b.it" = 99999999999\n',
+    ],
+)
+def test_huge_days_are_a_config_error(tmp_path, text):
+    with pytest.raises(ConfigError, match="al massimo 36500"):
+        load_accounts(write(tmp_path, text))

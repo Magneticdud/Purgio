@@ -214,6 +214,7 @@ def _to_message(
         recipients=_addresses((env.to or ()) + (env.cc or ()) + (env.bcc or ())) if env else (),
         flags=frozenset(_text(f) for f in data.get(b"FLAGS", ())),
         message_id=_text(env.message_id) if env and env.message_id else "",
+        senders=_addresses(env.from_) if env else (),
     )
 
 

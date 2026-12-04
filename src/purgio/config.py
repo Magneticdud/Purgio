@@ -46,6 +46,8 @@ TOP_LEVEL_KEYS = {"default_account", "account", "rules"}
 ACCOUNT_KEYS = {"host", "user", "port", "archive", "rules"}
 RULE_LIST_KEYS = ("whitelist", "redlist")
 RULE_TABLE_KEYS = ("delete_after_days", "keep_last")
+# giorni al massimo (100 anni): bastano, e numeri enormi farebbero traboccare le date
+MAX_DAYS = 36500
 RULE_KEYS = {
     "min_size_mb",
     "older_than_days",
@@ -145,7 +147,9 @@ def load_config(path: Path) -> tuple[dict[str, Account], str | None, dict]:
     return accounts, default, parse_rules(data.get("rules", {}), f"{path}: [rules]")
 
 
-def _number(where: str, key: str, value: object, minimum: int, integer: bool) -> int | float:
+def _number(
+    where: str, key: str, value: object, minimum: int, integer: bool, maximum: int | None = None
+) -> int | float:
     ok = int if integer else (int, float)
     if isinstance(value, bool) or not isinstance(value, ok):
         kind = "un numero intero" if integer else "un numero"
@@ -154,6 +158,8 @@ def _number(where: str, key: str, value: object, minimum: int, integer: bool) ->
         raise ConfigError(f"{where} {key} deve essere un numero finito")
     if value < minimum:
         raise ConfigError(f"{where} {key} deve essere almeno {minimum}: {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{where} {key} deve essere al massimo {maximum}: {value}")
     return value
 
 
@@ -181,7 +187,9 @@ def parse_rules(raw: object, where: str) -> dict:
     if "min_size_mb" in raw:
         out["min_size_mb"] = _number(where, "min_size_mb", raw["min_size_mb"], 0, False)
     if "older_than_days" in raw:
-        out["older_than_days"] = _number(where, "older_than_days", raw["older_than_days"], 0, True)
+        out["older_than_days"] = _number(
+            where, "older_than_days", raw["older_than_days"], 0, True, MAX_DAYS
+        )
     for key in ("protected_keywords", "add_protected_keywords"):
         if key in raw:
             words = [w.strip() for w in _strings(where, key, raw[key])]
@@ -208,7 +216,8 @@ def parse_rules(raw: object, where: str) -> dict:
             norm = _pattern(where, key, p)
             if norm in out[key]:
                 raise ConfigError(f"{where} {key}: «{norm}» compare due volte")
-            out[key][norm] = _number(where, f"{key} «{p}»", n, 1, True)
+            maximum = MAX_DAYS if key == "delete_after_days" else None
+            out[key][norm] = _number(where, f"{key} «{p}»", n, 1, True, maximum)
     seen: dict[str, str] = {}
     for key in (*RULE_LIST_KEYS, *RULE_TABLE_KEYS):
         for p in out.get(key, ()):
@@ -297,7 +306,10 @@ def resolve(
     Con ``with_rules`` (plan, trash) il file viene letto anche se la riga di comando è
     completa, e ``out["rules"]`` contiene le regole: una lista bianca ignorata per un file
     rotto farebbe proporre proprio i messaggi da tenere, quindi qui un file illeggibile è
-    sempre un errore. Senza file valgono le regole predefinite.
+    sempre un errore. Senza file valgono le regole predefinite. ``out["rules_source"]``
+    dice da dove vengono, per mostrarlo all'utente.
+
+    Le regole di un account valgono solo sulla sua casella (vedi _rules_account).
     """
     explicit_path = config_path is not None
     path = config_path or default_config_path()
@@ -309,6 +321,7 @@ def resolve(
             raise ConfigError(f"File di configurazione non trovato: {path}")
         if with_rules:
             out["rules"] = Rules()
+            out["rules_source"] = "predefinite (nessun file di configurazione)"
         return _finish(out)
     if not path.is_file():
         if requested is not None or explicit_path:
@@ -321,13 +334,12 @@ def resolve(
     accounts, default, global_rules = load_config(path)
     if complete and requested is None:
         # qui si arriva solo per le regole: l'account serve solo a trovare le sue
-        acc = _account_for_rules(accounts, out)
-        account_rules = acc.rules if acc else {}
-        out["rules"] = build_rules(global_rules, account_rules, str(path))
+        acc = _account_for_mailbox(accounts, out["host"], out["user"], path)
+        if acc is not None and "port" in out and out["port"] is None:
+            out["port"] = acc.port
+        _set_rules(out, global_rules, acc, path)
         return _finish(out)
     acc = pick_account(accounts, default, requested, path)
-    if with_rules:
-        out["rules"] = build_rules(global_rules, acc.rules, str(path))
     for key in ("host", "user", "port", "archive"):
         if key in out and out[key] is None:
             out[key] = getattr(acc, key)
@@ -336,23 +348,92 @@ def resolve(
         raise ConfigError(
             f"Account «{acc.name}»: mancano {_flags(missing)} (né in {path} né da riga di comando)"
         )
+    if with_rules:
+        rules_acc = _rules_account(accounts, acc, requested is not None, out, path)
+        _set_rules(out, global_rules, rules_acc, path)
     return _finish(out)
 
 
-def _account_for_rules(accounts: dict[str, Account], cli: dict[str, object]) -> Account | None:
-    """Account le cui regole valgono quando host/utente arrivano tutti da riga di comando.
+def _norm(value: object) -> str:
+    """Host o utente confrontabile: senza spazi, minuscolo, senza il punto finale del DNS."""
+    return str(value or "").strip().lower().rstrip(".")
 
-    Solo quello con lo stesso host e utente: le liste di un account non devono finire su
-    un'altra casella. Se nessuno (o più d'uno) corrisponde, valgono solo le regole globali.
+
+def _same(account_value: str | None, value: object) -> bool:
+    """Un campo assente nell'account viene dalla riga di comando: non lo distingue."""
+    return account_value is None or _norm(account_value) == _norm(value)
+
+
+def _rules_account(
+    accounts: dict[str, Account],
+    picked: Account,
+    explicit: bool,
+    out: dict[str, object],
+    path: Path,
+) -> Account | None:
+    """Account le cui regole valgono, dopo aver completato host/utente con ``picked``.
+
+    Le regole dell'account scelto valgono solo se la casella è la sua. Con --account
+    esplicito basta lo stesso utente (l'host può essere un alias, es. imap.zoho.eu per
+    imappro.zoho.eu); se l'utente è un altro è un errore. Se l'account è solo quello
+    predefinito (o l'unico) e la casella è un'altra, si cerca l'account di quella casella.
     """
-    host = str(cli.get("host")).lower()
-    user = str(cli.get("user")).lower()
-    same = [
-        a
-        for a in accounts.values()
-        if (a.host or "").lower() == host and (a.user or "").lower() == user
-    ]
-    return same[0] if len(same) == 1 else None
+    host, user = out.get("host"), out.get("user")
+    if _same(picked.user, user) and _same(picked.host, host):
+        return picked
+    if explicit:
+        if _same(picked.user, user):
+            return picked
+        raise ConfigError(
+            f"--user {_norm(user)} non è l'utente dell'account «{picked.name}» "
+            f"({picked.user}): le sue regole finirebbero su un'altra casella. "
+            "Togli --account oppure --user"
+        )
+    return _account_for_mailbox(accounts, host, user, path)
+
+
+def _account_for_mailbox(
+    accounts: dict[str, Account], host: object, user: object, path: Path
+) -> Account | None:
+    """L'account della casella host/utente, o None se il file non ne ha (solo [rules]).
+
+    Mai un ripiego silenzioso: se più account hanno questa casella e regole, o se l'utente
+    è quello di un account con regole ma l'host è scritto diversamente, è un errore (la
+    lista bianca di quell'account sparirebbe senza dirlo).
+    """
+    same_user = [a for a in accounts.values() if a.user and _norm(a.user) == _norm(user)]
+    exact = [a for a in same_user if _same(a.host, host)]
+    if len(exact) > 1 and any(a.rules for a in exact):
+        names = ", ".join(a.name for a in exact)
+        raise ConfigError(
+            f"{path}: più account per {_norm(user)} su {_norm(host)} ({names}) e non so "
+            "di quale usare le regole: togli il doppione o scegline uno con --account"
+        )
+    if exact:
+        return exact[0]
+    with_rules = [a for a in same_user if a.rules]
+    if with_rules:
+        a = with_rules[0]
+        raise ConfigError(
+            f"{_norm(user)} è l'utente dell'account «{a.name}», che ha regole proprie, ma "
+            f"l'host {_norm(host)} non è il suo ({a.host}). Per usarne le regole (lista "
+            f"bianca compresa) aggiungi --account {a.name}; se è un'altra casella, "
+            "correggi --host o usa un altro --config"
+        )
+    return None
+
+
+def _set_rules(out: dict[str, object], global_rules: dict, acc: Account | None, path: Path) -> None:
+    out["rules"] = build_rules(global_rules, acc.rules if acc else {}, str(path))
+    if acc is not None and acc.rules:
+        out["rules_source"] = f"[rules] + account «{acc.name}»"
+    elif acc is not None:
+        out["rules_source"] = f"solo [rules] (l'account «{acc.name}» non ha regole proprie)"
+    else:
+        out["rules_source"] = (
+            f"solo [rules] (nessun account di {path} è {_norm(out.get('user'))} "
+            f"su {_norm(out.get('host'))})"
+        )
 
 
 def _flags(keys: list[str]) -> str:

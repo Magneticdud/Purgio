@@ -389,3 +389,131 @@ def test_broken_config_stops_trash_even_with_complete_cli(setup, tmp_path, capsy
     assert cli.main(args) == 2
     assert "TOML non valido" in capsys.readouterr().err
     assert backend.moves == []
+
+
+# --- correzioni dalla review della PR #27 ---
+
+
+def test_keep_last_counts_received_and_sent_separately():
+    """Le risposte inviate più recenti non devono far cestinare tutti i report ricevuti."""
+    me = "io@me.it"
+    received = [
+        msg(i, 0.01, sender="report@f.example", date=datetime(2026, i, 1)) for i in (1, 2, 3)
+    ]
+    sent = [
+        msg(
+            10 + i,
+            0.01,
+            sender=me,
+            direction=Direction.SENT,
+            recipients=("report@f.example",),
+            date=datetime(2026, 5 + i, 1),
+            folder="Sent",
+        )
+        for i in (1, 2)
+    ]
+    plan = build_plan(
+        received + sent, Rules(keep_last={"report@f.example": 2}), NOW, own_addresses=[me]
+    )
+    assert uids(plan) == [1]  # restano gli ultimi 2 ricevuti (2, 3) e le 2 inviate
+
+
+@pytest.mark.parametrize("protection", ["star", "keyword"])
+def test_protections_hold_on_keep_last_and_delete_after(protection):
+    kw = {"flags": ["\\Flagged"]} if protection == "star" else {"subject": "Fattura marzo"}
+    msgs = [
+        msg(1, 0.01, sender="r@keep.example", date=datetime(2026, 1, 1), **kw),
+        msg(2, 0.01, sender="r@keep.example", date=datetime(2026, 2, 1)),
+        msg(3, 0.01, sender="r@keep.example", date=datetime(2026, 3, 1)),
+        msg(4, 0.01, sender="bot@old.example", date=datetime(2025, 1, 1), **kw),
+        msg(5, 0.01, sender="bot@old.example", date=datetime(2025, 1, 2)),
+    ]
+    rules = Rules(keep_last={"r@keep.example": 1}, delete_after_days={"*@old.example": 30})
+    plan = build_plan(msgs, rules, NOW)
+    assert uids(plan) == [2, 5]
+    assert sorted(m.uid for m, _r in plan.protected) == [1, 4]
+
+
+@pytest.mark.parametrize(
+    ("keyword", "subject"),
+    [
+        ("c++", "Corso C++ avanzato"),
+        ("#urgente", "Re: #urgente rinnovo"),
+        ("(riservato)", "Bilancio (riservato)"),
+        ("€", "Rimborso 30 €"),
+        ("€", "Rimborso 30€"),
+    ],
+)
+def test_keywords_with_symbols_protect(keyword, subject):
+    m = msg(1, 50, sender="news@shop.example", subject=subject)
+    plan = build_plan([m], Rules(redlist=("news@shop.example",), keywords=(keyword,)), NOW)
+    assert plan.candidates == []
+    assert plan.protected[0][1] == f"oggetto contiene «{keyword}»"
+
+
+def test_keyword_boundaries_still_hold_for_words():
+    m = msg(1, 50, subject="Ordinetto di prova")  # "ordine" non è una parola intera qui
+    assert uids(build_plan([m], Rules(keywords=("ordine",)), NOW)) == [1]
+
+
+def test_whitelist_wins_on_any_from_address():
+    m = MessageInfo(
+        folder="INBOX",
+        uid=1,
+        uidvalidity=1,
+        direction=Direction.RECEIVED,
+        date=OLD,
+        size=50 * MB,
+        subject="scan",
+        sender="news@red.it",
+        senders=("news@red.it", "capo@cliente.it"),
+    )
+    rules = Rules(whitelist=("*@cliente.it",), redlist=("news@red.it",))
+    plan = build_plan([m], rules, NOW)
+    assert plan.candidates == [] and plan.kept[0][1] == "*@cliente.it"
+
+
+def test_group_of_sent_mail_prefers_company_recipient_in_header_order():
+    m = msg(
+        1,
+        30,
+        direction=Direction.SENT,
+        sender="io@me.it",
+        recipients=("zeta@ditta.it", "amico@gmail.com", "alfa@altra.example"),
+    )
+    plan = build_plan([m], Rules(), NOW, own_addresses=["io@me.it"])
+    groups = group_plan(plan.to_trash, own_addresses=["io@me.it"])
+    # non il CC Gmail (primo in ordine alfabetico) né l'ultimo: il primo destinatario aziendale
+    assert [(g.key, g.by_domain) for g in groups] == [("ditta.it", True)]
+    only_generic = msg(2, 30, direction=Direction.SENT, recipients=("b@gmail.com", "a@libero.it"))
+    plan = build_plan([only_generic], Rules(), NOW)
+    assert [g.key for g in group_plan(plan.to_trash)] == ["b@gmail.com"]
+
+
+def test_older_than_days_from_cli_is_validated(setup, capsys):
+    config, _backend = setup
+    with pytest.raises(SystemExit):
+        cli.main(["plan", "--config", str(config), "--older-than-days", "1000000"])
+    assert "36500" in capsys.readouterr().err
+
+
+def test_target_gb_help_says_it_limits_only_the_base_rule(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["trash", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "lista rossa" in out and "solo la regola base" in out
+
+
+def test_plan_and_trash_say_which_rules_they_use(setup, capsys, tmp_path):
+    config, _backend = setup
+    assert cli.main(["plan", "--config", str(config)]) == 0
+    assert "Regole: solo [rules]" in capsys.readouterr().out  # «lavoro» non ha regole proprie
+    config.write_text(config.read_text() + '\n[account.lavoro.rules]\nredlist = ["x@y.it"]\n')
+    assert cli.main(["trash", "--config", str(config)]) == 0
+    assert "Regole: [rules] + account «lavoro»" in capsys.readouterr().out
+    # un'altra casella: le regole di «lavoro» non la seguono, e lo dice
+    other = ["--user", "altro@me.it", "--host", "imap.example", "--to", str(tmp_path / "nas")]
+    assert cli.main(["trash", "--config", str(config), *other]) == 0
+    assert "Regole: solo [rules] (nessun account" in capsys.readouterr().out
+    assert cli.main(["plan", "--config", str(config), "--user", "altro@me.it"]) == 0
+    assert "Regole: solo [rules] (nessun account" in capsys.readouterr().out

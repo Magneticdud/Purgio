@@ -4,9 +4,9 @@ Tutto qui è puro: dati i metadati dei messaggi e le regole, calcola cosa andreb
 Cestino e perché. Non tocca la casella: lo spostamento resta a ``cleanup.move_to_trash``,
 che sposta solo ciò che ha una copia verificata nell'archivio.
 
-Come si decide, messaggio per messaggio (i "corrispondenti" sono il mittente per la posta
-ricevuta, i destinatari per quella inviata; i propri indirizzi non contano se ce ne sono
-altri):
+Come si decide, messaggio per messaggio (i "corrispondenti" sono i mittenti del From per
+la posta ricevuta, i destinatari per quella inviata; i propri indirizzi non contano se ce
+ne sono altri):
 
 1. un corrispondente in **lista bianca** → il messaggio non viene mai proposto;
 2. le regole per indirizzo/dominio (lista rossa, "elimina dopo X giorni", "tieni solo le
@@ -18,6 +18,10 @@ altri):
    al loro posto (vengono elencati come protetti).
 
 Una regola per l'indirizzo esatto vince su quella per il suo dominio (``*@dominio``).
+
+"Tieni solo le ultime N" conta per indirizzo e per direzione: si tengono gli ultimi N
+messaggi ricevuti da quell'indirizzo e, a parte, gli ultimi N inviati a lui. Contandoli
+insieme, qualche risposta recente farebbe cestinare tutta la posta ricevuta.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 
 from purgio.core.cleanup import DEFAULT_PROTECTED_KEYWORDS, _naive, protection_reason
-from purgio.core.models import MessageInfo
+from purgio.core.models import Direction, MessageInfo
 
 MB = 1024 * 1024
 DEFAULT_MIN_SIZE = 20 * MB
@@ -181,7 +185,8 @@ class Plan:
 
 
 def _who(msg: MessageInfo, own: set[str]) -> list[str]:
-    addrs = sorted({a.strip().lower() for a in msg.correspondents if a and a.strip()})
+    """Corrispondenti in minuscolo, nell'ordine dell'intestazione (To, poi Cc e Bcc)."""
+    addrs = list(dict.fromkeys(a.strip().lower() for a in msg.correspondents if a and a.strip()))
     others = [a for a in addrs if a not in own]
     return others or addrs
 
@@ -207,25 +212,26 @@ def build_plan(
     messages = list(messages)
     who = {_key(m): _who(m, own) for m in messages}
 
-    # "tieni solo le ultime N": i più recenti N di ogni corrispondente con quella regola
-    by_addr: dict[str, list[MessageInfo]] = {}
+    # "tieni solo le ultime N": i più recenti N di ogni corrispondente con quella regola,
+    # contati a parte per ricevuti e inviati (vedi il docstring del modulo)
+    by_addr: dict[tuple[str, Direction], list[MessageInfo]] = {}
     for m in messages:
         for a in who[_key(m)]:
             rule = rules.rule_for(a)
             if rule is not None and rule.kind is RuleKind.KEEP_LAST:
-                by_addr.setdefault(a, []).append(m)
-    recent: dict[str, set[tuple[str, int, int]]] = {}
-    for a, msgs in by_addr.items():
+                by_addr.setdefault((a, m.direction), []).append(m)
+    recent: dict[tuple[str, Direction], set[tuple[str, int, int]]] = {}
+    for (a, direction), msgs in by_addr.items():
         n = rules.rule_for(a).value or 0
         msgs.sort(key=lambda m: _naive(m.date), reverse=True)
-        recent[a] = {_key(m) for m in msgs[:n]}
+        recent[(a, direction)] = {_key(m) for m in msgs[:n]}
 
     def says_trash(addr: str, rule: Rule, m: MessageInfo) -> bool:
         if rule.kind is RuleKind.REDLIST:
             return True
         if rule.kind is RuleKind.DELETE_AFTER:
             return _naive(m.date) < now - timedelta(days=rule.value or 0)
-        return _key(m) not in recent[addr]  # KEEP_LAST
+        return _key(m) not in recent[(addr, m.direction)]  # KEEP_LAST
 
     plan = Plan()
     base: list[MessageInfo] = []
@@ -280,22 +286,27 @@ class PlanGroup:
 
 
 def group_key(msg: MessageInfo, own_addresses: Iterable[str] = ()) -> tuple[str, bool]:
-    """(chiave, per dominio?) del gruppo in cui mostrare un messaggio nell'anteprima."""
+    """(chiave, per dominio?) del gruppo in cui mostrare un messaggio nell'anteprima.
+
+    Con più corrispondenti vale il primo con un dominio aziendale, nell'ordine
+    dell'intestazione: un messaggio a un cliente con un Gmail in copia va nel gruppo del
+    cliente. Se sono tutti su provider generici, il primo indirizzo.
+    """
     addrs = _who(msg, {a.lower() for a in own_addresses})
     if not addrs:
         return "(senza indirizzo)", False
-    addr = addrs[0]
-    domain = addr.rpartition("@")[2]
-    if domain and not is_generic_domain(domain):
-        return domain, True
-    return addr, False
+    for addr in addrs:
+        domain = addr.rpartition("@")[2]
+        if domain and not is_generic_domain(domain):
+            return domain, True
+    return addrs[0], False
 
 
 def group_plan(items: Iterable[Planned], own_addresses: Iterable[str] = ()) -> list[PlanGroup]:
     """Raggruppa per dominio (o per indirizzo sui provider generici), dal più pesante.
 
-    Ogni messaggio sta in un solo gruppo (quello del primo corrispondente), così la somma
-    dei gruppi è lo spazio che si libera davvero.
+    Ogni messaggio sta in un solo gruppo (vedi group_key), così la somma dei gruppi è lo
+    spazio che si libera davvero.
     """
     own = list(own_addresses)
     groups: dict[str, PlanGroup] = {}

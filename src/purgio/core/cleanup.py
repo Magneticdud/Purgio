@@ -54,11 +54,23 @@ def _naive(d: datetime) -> datetime:
     return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
 
 
+def keyword_pattern(kw: str) -> str:
+    """Regex per una parola protetta: intera, ma anche se inizia o finisce con un simbolo.
+
+    ``\b`` non va: tra uno spazio e «#» (o dopo «+», «)», «€») non c'è un confine di
+    parola, e «#urgente» o «c++» non troverebbero mai nulla. Il confine si chiede solo sul
+    lato in cui la parola comincia o finisce con una lettera o una cifra.
+    """
+    start = r"(?<!\w)" if re.match(r"\w", kw) else ""
+    end = r"(?!\w)" if re.search(r"\w$", kw) else ""
+    return f"{start}{re.escape(kw)}{end}"
+
+
 def protection_reason(msg: MessageInfo, keywords: Iterable[str]) -> str | None:
     if msg.flagged:
         return "con stella"
     for kw in keywords:
-        if re.search(rf"\b{re.escape(kw)}\b", msg.subject, re.IGNORECASE):
+        if re.search(keyword_pattern(kw), msg.subject, re.IGNORECASE):
             return f"oggetto contiene «{kw}»"
     return None
 
