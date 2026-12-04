@@ -152,6 +152,42 @@ uv sync
 uv run purgio scan --host imap.zoho.eu --user tu@example.com
 ```
 
+### File di configurazione
+
+Per non ripetere `--host --user --to` a ogni comando, crea
+`~/.config/purgio/config.toml` (su altri sistemi la cartella è quella di
+[platformdirs](https://pypi.org/project/platformdirs/); puoi sceglierne un'altra con
+`--config` o con la variabile `PURGIO_CONFIG`):
+
+```toml
+default_account = "lavoro"      # facoltativo se l'account è uno solo
+
+[account.lavoro]
+host = "imappro.zoho.eu"
+user = "tu@example.com"
+archive = "/mnt/nas/posta"      # equivale a --to
+port = 993                      # facoltativo
+
+[account.casa]
+host = "imap.example.org"
+user = "io@example.org"
+archive = "/mnt/nas/casa"
+```
+
+- `--account NOME` sceglie l'account. Senza, vale `default_account`, oppure l'unico
+  account del file; con più account e nessun predefinito Purgio si ferma e chiede quale.
+- Le opzioni da riga di comando **vincono sempre** sul file (`--account lavoro --to /altra`
+  usa host e utente di «lavoro» ma l'archivio indicato). Se `--host`, `--user` e `--to`
+  sono tutte date, il file non viene nemmeno letto.
+- Un `archive` relativo vale rispetto alla cartella del file di configurazione; `~` è
+  espanso.
+- **La password non va nel file**: resta nel portachiavi (`--save-password`) o in
+  `PURGIO_PASSWORD`. Una chiave `password` nel file è rifiutata con un errore.
+- Le sezioni `[rules]` e `[account.NOME.rules]` sono riservate alle regole di pulizia
+  (lista bianca/rossa, scadenze: in arrivo) e per ora vengono ignorate.
+
+Con il file, gli esempi più sopra si riducono a `purgio backup`, `purgio runs --account casa`.
+
 Opzioni utili: `--months 12`, `--top 50`, `--no-sent`, `--save-password` (salva la
 password nel portachiavi di sistema). In alternativa la password può essere passata con la
 variabile d'ambiente `PURGIO_PASSWORD`.
