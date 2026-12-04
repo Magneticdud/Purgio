@@ -17,6 +17,10 @@ class MoveError(RuntimeError):
     """Uno spostamento rifiutato prima di toccare la casella (UIDVALIDITY, capacità...)."""
 
 
+class FolderError(RuntimeError):
+    """Una cartella che il server non lascia aprire (inesistente, senza permessi...)."""
+
+
 class AppendError(RuntimeError):
     """Il server ha rifiutato di aggiungere un messaggio (cartella inesistente, quota...)."""
 
@@ -48,7 +52,10 @@ class MailBackend(Protocol):
     def find_by_message_id(
         self, folder: str, message_ids: Iterable[str]
     ) -> tuple[int, dict[str, list[tuple[int, int]]]]:
-        """UIDVALIDITY di `folder` e, per Message-ID, le coppie (uid, dimensione). Sola lettura."""
+        """UIDVALIDITY di `folder` e, per Message-ID, le coppie (uid, dimensione). Sola lettura.
+
+        FolderError se la cartella non si può aprire.
+        """
         ...
 
     def append(

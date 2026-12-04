@@ -317,6 +317,8 @@ def cmd_undo(args: argparse.Namespace) -> int:
             f"{len(res.not_found)} non trovati nel Cestino (svuotato?). Si possono ricaricare "
             f"dal backup con: purgio restore --run {args.run_id} …"
         )
+    for why in res.folder_errors:
+        print(f"Saltato: {why}.", file=sys.stderr)
     if res.error:
         print(
             f"Interrotto: {res.error}. Rilancia «purgio undo», oppure ricarica dal backup con "
@@ -324,7 +326,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    return 0
+    return 1 if res.folder_errors else 0
 
 
 def cmd_restore(args: argparse.Namespace) -> int:

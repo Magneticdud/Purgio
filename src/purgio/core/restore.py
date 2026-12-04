@@ -8,8 +8,8 @@
   (INTERNALDATE) e flag. Serve quando il Cestino è già stato svuotato.
 
 Niente duplicati: un messaggio già presente nella cartella di destinazione (stesso
-Message-ID) non viene aggiunto di nuovo, e ogni messaggio rimesso a posto viene
-registrato nella tabella `restores`, così un secondo undo/restore lo salta.
+Message-ID e stessa dimensione) non viene aggiunto di nuovo, e ogni messaggio rimesso a
+posto viene registrato nella tabella `restores`, così un secondo undo/restore lo salta.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from email.utils import parsedate_to_datetime
 from itertools import groupby
 from pathlib import Path
 
-from purgio.core.backend import AppendError, MoveError
+from purgio.core.backend import AppendError, FolderError, MoveError
 from purgio.core.backup import Archive, MoveRecord
 from purgio.core.cleanup import MOVE_BATCH
 
@@ -42,6 +42,7 @@ class UndoResult:
     already_undone: list[MoveRecord] = field(default_factory=list)  # da un undo precedente
     not_found: list[MoveRecord] = field(default_factory=list)  # non più nel Cestino
     not_moved: list[MoveRecord] = field(default_factory=list)  # il server non li ha spostati
+    folder_errors: list[str] = field(default_factory=list)  # cartelle non apribili
     error: str | None = None  # motivo per cui ci si è fermati (es. UIDVALIDITY cambiato)
 
     @property
@@ -83,17 +84,26 @@ def undo_run(
         group = list(group)
         mids = {m.message_id for m in group}
         # La cartella d'origine si guarda prima di toccare il Cestino: ciò che c'è già resta.
-        _, present = backend.find_by_message_id(folder, mids)
-        uidvalidity, in_trash = backend.find_by_message_id(trash, mids)
+        try:
+            _, present = backend.find_by_message_id(folder, mids)
+            uidvalidity, in_trash = backend.find_by_message_id(trash, mids)
+        except FolderError as e:
+            # Cartella sparita o non apribile: si salta il gruppo, il resto prosegue.
+            result.folder_errors.append(str(e))
+            result.not_moved += group
+            continue
         todo: list[tuple[MoveRecord, int]] = []
         used: set[int] = set()
-        # Quante copie di ogni Message-ID sono già nella cartella: tante quante ne
-        # mancherebbero, si considerano già al loro posto. Non si registrano come rimesse
-        # a posto (il messaggio resta nel Cestino): un undo successivo le ricontrolla.
-        spare = {mid: len(found) for mid, found in present.items()}
+        # Una copia già nella cartella (stesso Message-ID e stessa dimensione, ogni UID
+        # contato una volta sola) conta come già al suo posto. Un messaggio diverso con lo
+        # stesso Message-ID (es. la copia arrivata dalla mailing list) non basta. Non si
+        # registrano come rimesse a posto (il messaggio resta nel Cestino): un undo
+        # successivo le ricontrolla.
+        used_here: set[int] = set()
         for m in group:
-            if spare.get(m.message_id, 0) > 0:
-                spare[m.message_id] -= 1
+            here = _pick(present.get(m.message_id, []), m.size, used_here)
+            if here is not None:
+                used_here.add(here)
                 result.already_there.append(m)
                 continue
             uid = _pick(in_trash.get(m.message_id, []), m.size, used)
@@ -284,12 +294,25 @@ def restore_items(
                 todo.append(pending)
         if not todo:
             continue
-        _, present = backend.find_by_message_id(folder, {g[0].message_id for g in todo})
-        spare = {mid: len(found) for mid, found in present.items()}
+        try:
+            _, present = backend.find_by_message_id(folder, {g[0].message_id for g in todo})
+        except FolderError as e:
+            # Cartella inesistente o non apribile: niente APPEND, si passa alle altre.
+            for same in todo:
+                result.invalid.append((same[0], f"rifiutato dal server: {e}"))
+            continue
+        used_here: set[int] = set()
         for same in todo:
             it = same[0]
-            if it.message_id and spare.get(it.message_id, 0) >= len(same):
-                spare[it.message_id] -= len(same)
+            # Contano solo le copie con la stessa dimensione del .eml: un messaggio diverso
+            # con lo stesso Message-ID (es. dalla mailing list) non lo sostituisce.
+            copies = [
+                uid
+                for uid, size in present.get(it.message_id, [])
+                if size == it.size and uid not in used_here
+            ]
+            if it.message_id and len(copies) >= len(same):
+                used_here.update(copies[: len(same)])
                 result.already_there += same
                 continue
             try:

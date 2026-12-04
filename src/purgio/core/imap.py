@@ -15,7 +15,7 @@ from email.header import decode_header, make_header
 from imapclient import IMAPClient
 from imapclient.response_types import Address, Envelope
 
-from purgio.core.backend import AppendError, MoveError
+from purgio.core.backend import AppendError, FolderError, MoveError
 from purgio.core.models import Direction, MessageInfo
 
 FETCH_BATCH = 500
@@ -126,9 +126,15 @@ class ImapBackend:
         """UIDVALIDITY di `folder` e, per ogni Message-ID presente, le coppie (uid, dimensione).
 
         Sola lettura. La ricerca HEADER del server è per sottostringa: il Message-ID viene
-        poi confrontato esattamente con quello dell'ENVELOPE.
+        poi confrontato esattamente con quello dell'ENVELOPE. FolderError se la cartella
+        non si può aprire (es. inesistente).
         """
-        info = self.client.select_folder(folder, readonly=True)
+        try:
+            info = self.client.select_folder(folder, readonly=True)
+        except IMAPClient.AbortError:
+            raise  # connessione caduta
+        except IMAPClient.Error as e:
+            raise FolderError(f"cartella {folder} non accessibile: {e}") from e
         uidvalidity = int(info[b"UIDVALIDITY"])
         wanted = {m for m in message_ids if m}
         uids: set[int] = set()
@@ -137,8 +143,10 @@ class ImapBackend:
                 uids.update(self.client.search(["HEADER", "Message-ID", mid]))
             except IMAPClient.AbortError:
                 raise  # connessione caduta
+            except UnicodeError:
+                continue  # Message-ID non ASCII: imapclient non lo invia, risulta non trovato
             except IMAPClient.Error:
-                continue  # ricerca rifiutata (es. caratteri non ASCII): risulta non trovato
+                continue  # ricerca rifiutata dal server: risulta non trovato
         found: dict[str, list[tuple[int, int]]] = {}
         if uids:
             data = self._fetch(folder, sorted(uids), [b"ENVELOPE", b"RFC822.SIZE"])

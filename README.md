@@ -121,18 +121,24 @@ uv run purgio restore /mnt/nas/posta/…/2024-05-06_070809_ab12….eml --host �
   con lo stesso percorso di `trash`: MOVE, oppure COPY + `UID EXPUNGE` se il server ha
   UIDPLUS, controllo dell'UIDVALIDITY del Cestino (se cambia tra la ricerca e lo
   spostamento si ferma: basta rilanciarlo). Se il server non ha né MOVE né UIDPLUS non
-  tocca nulla e suggerisce `restore`. I messaggi senza Message-ID o non più nel Cestino
-  vengono segnalati: si recuperano con `restore --run`.
+  tocca nulla e suggerisce `restore`. I messaggi senza Message-ID (o con un Message-ID
+  non ASCII) o non più nel Cestino vengono segnalati: si recuperano con `restore --run`.
+  Se la cartella d'origine non esiste più, i suoi messaggi restano nel Cestino e viene
+  segnalato; gli altri vengono riportati.
 - `restore` rimette i `.eml` con APPEND, conservando la data di ricezione (INTERNALDATE)
   e i flag (letto, risposto, stella…). Prima riverifica lo SHA-256 del file. I flag
-  vengono salvati nell'indice solo dai backup fatti con questa versione in poi: i
-  messaggi salvati prima tornano senza flag (cioè non letti).
+  sono quelli del momento del **backup**, non del `trash`: un messaggio salvato tempo
+  prima e letto dopo torna non letto. I flag vengono salvati nell'indice solo dai backup
+  fatti con questa versione in poi: i messaggi salvati prima tornano senza flag (cioè
+  non letti).
   Se il server rifiuta un messaggio (quota, cartella inesistente) lo segnala e prosegue.
 - **Niente duplicati**: un messaggio già presente nella cartella di destinazione (stesso
-  Message-ID) non viene aggiunto di nuovo (la sua copia nel Cestino resta lì), e ciò che
-  è già stato rimesso a posto da un `undo` o `restore` precedente (tabella `restores`
-  dell'indice) viene saltato. Più copie identiche dello stesso messaggio in
-  un'esecuzione tornano come una sola.
+  Message-ID **e stessa dimensione**; un messaggio diverso con lo stesso Message-ID, come
+  la copia arrivata da una mailing list, non conta) non viene aggiunto di nuovo (con
+  `undo` la sua copia nel Cestino resta lì), e ciò che è già stato rimesso a posto da un
+  `undo` o `restore` precedente (tabella `restores` dell'indice) viene saltato. Con
+  `restore`, più copie identiche dello stesso messaggio in un'esecuzione tornano come
+  una sola; `undo` invece le riporta tutte, com'erano prima del `trash`.
 - Anche `undo` e `restore` senza `--yes` mostrano solo un'anteprima.
 
 

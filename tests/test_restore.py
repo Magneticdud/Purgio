@@ -5,12 +5,14 @@ la scelta tra MOVE, COPY + UID EXPUNGE e il rifiuto quando il server non ha ness
 """
 
 import json
+import re
 import sqlite3
 from datetime import datetime
 from email import message_from_bytes
 from email.utils import parseaddr
 
 import pytest
+from imapclient.imapclient import _normalise_search_criteria
 from imapclient.response_types import Address, Envelope
 
 from purgio import cli
@@ -38,11 +40,17 @@ def raw_msg(n, mid=None, size=0):
     return (head + "\r\n" + "x" * size + f"corpo {n}\r\n").encode()
 
 
+def header_mid(raw):
+    """Il Message-ID così com'è nei byte (anche non ASCII, come lo darebbe il server)."""
+    found = re.search(rb"^Message-ID: (.*?)\r?$", raw, re.MULTILINE)
+    return found.group(1).decode() if found else ""
+
+
 def envelope(raw):
     msg = message_from_bytes(raw)
     _name, addr = parseaddr(msg["From"])
     box, host = addr.split("@")
-    mid = msg["Message-ID"]
+    mid = header_mid(raw)
     return Envelope(
         None,
         msg["Subject"].encode(),
@@ -96,6 +104,8 @@ class FakeIMAPClient:
     def select_folder(self, folder, readonly=False):
         if self.on_select:
             self.on_select(folder, readonly)
+        if folder not in self.folders:
+            raise imap_mod.IMAPClient.Error(f"select failed: {folder} does not exist")
         self.selected = folder
         return {b"UIDVALIDITY": self.folders[folder]["uidvalidity"]}
 
@@ -103,6 +113,7 @@ class FakeIMAPClient:
         return self.folders[self.selected]["msgs"]
 
     def search(self, criteria):
+        _normalise_search_criteria(criteria)  # come imapclient: es. niente non ASCII
         msgs = self._msgs()
         if criteria[0] == "UID":
             wanted = {int(u) for u in criteria[1].split(",")}
@@ -112,7 +123,7 @@ class FakeIMAPClient:
             assert header == "Message-ID"
             out = []
             for uid, m in msgs.items():
-                got = message_from_bytes(m["raw"])["Message-ID"] or ""
+                got = header_mid(m["raw"])
                 if value.lower() in got.lower():  # come i server: sottostringa
                     out.append(uid)
             return sorted(out)
@@ -160,6 +171,8 @@ class FakeIMAPClient:
                 del self._msgs()[uid]
 
     def append(self, folder, msg, flags=(), msg_time=None):
+        if folder not in self.folders:
+            raise imap_mod.IMAPClient.Error(f"APPEND failed: {folder} does not exist")
         self.appends.append((folder, msg, tuple(flags), msg_time))
         self.add(folder, msg, flags, msg_time or datetime(2026, 12, 4))
         return b"OK"
@@ -628,3 +641,74 @@ def test_refused_search_counts_as_not_found(archive):
     res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
     assert len(res.not_found) == 1
     assert client.commands == []
+
+
+def test_undo_ignores_a_different_message_with_the_same_message_id(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1, size=5000))
+    trash_run(archive, client)
+    # un altro messaggio con lo stesso Message-ID ma contenuto diverso (es. dalla lista)
+    other = raw_msg(2, mid="<m1@example.com>")
+    client.add("INBOX", other)
+
+    res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
+
+    assert (len(res.restored), len(res.already_there)) == (1, 0)
+    assert client.contents("INBOX") == sorted([raw_msg(1, size=5000), other])
+    assert client.contents(TRASH) == []
+
+
+def test_restore_ignores_a_different_message_with_the_same_message_id(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1, size=5000))
+    trash_run(archive, client)
+    client.folders[TRASH]["msgs"].clear()
+    other = raw_msg(2, mid="<m1@example.com>")
+    client.add("INBOX", other)
+
+    items, _ = items_for_run(archive, "20261204-100000")
+    res = restore_items(make_backend(client), archive, items, "restore-1")
+
+    assert (len(res.restored), len(res.already_there)) == (1, 0)
+    assert client.contents("INBOX") == sorted([raw_msg(1, size=5000), other])
+
+
+def test_non_ascii_message_id_counts_as_not_found(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1, mid="<\u00e8@example.com>"))
+    client.add("INBOX", raw_msg(2))
+    trash_run(archive, client)
+
+    res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
+
+    assert [m.message_id for m in res.not_found] == ["<\u00e8@example.com>"]
+    assert [m.message_id for m in res.restored] == ["<m2@example.com>"]
+
+
+def test_restore_to_a_missing_folder_is_reported(archive, cli_env, capsys):
+    client = cli_env
+    client.add("INBOX", raw_msg(1))
+    trash_run(archive, client, run_id="r1")
+    client.folders[TRASH]["msgs"].clear()
+
+    assert cli.main(["restore", "--run", "r1", "--folder", "Nessuna", *ACCOUNT, "--yes"]) == 1
+    err = capsys.readouterr().err
+    assert "Nessuna" in err and "rifiutato dal server" in err
+    assert client.appends == []
+    assert archive.restored_move_ids() == set()
+
+
+def test_undo_with_missing_origin_folder_is_reported(archive, cli_env, capsys):
+    client = cli_env
+    client.add("INBOX", raw_msg(1))
+    client.add("Sent", raw_msg(2))
+    trash_run(archive, client, run_id="r1")
+    trash_run(archive, client, run_id="r1", direction=Direction.SENT)
+    del client.folders["Sent"]  # la cartella d'origine non esiste più
+
+    assert cli.main(["undo", "r1", *ACCOUNT, "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "Sent" in captured.err and "non accessibile" in captured.err
+    assert "1 messaggi riportati" in captured.out
+    assert client.contents("INBOX") == [raw_msg(1)]
+    assert client.contents(TRASH) == [raw_msg(2)]  # resta nel Cestino, nessun traceback
