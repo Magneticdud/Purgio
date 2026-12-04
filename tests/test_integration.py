@@ -20,6 +20,7 @@ creati da questi test) la fixture fallisce senza cancellare niente.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 from datetime import datetime, timedelta
@@ -259,13 +260,17 @@ def test_trash_refused_without_move_and_uidplus(client, backend, archive):
 
 
 def test_uidvalidity_mismatch_moves_nothing(client, backend):
-    """Cartella cancellata e ricreata dopo la scansione: l'UIDVALIDITY cambia, non si sposta nulla.
+    """UIDVALIDITY diverso da quello della scansione: non si sposta nulla.
 
-    Si ricrea davvero una cartella dedicata. Se il server dovesse restituire lo stesso
-    UIDVALIDITY (il protocollo non lo esclude per un nome riusato) si ripiega su un valore
-    diverso inventato, così il confronto di Purgio viene comunque provato.
+    Si cancella e ricrea davvero una cartella dedicata. GreenMail però usa i secondi
+    epoch come UIDVALIDITY, quindi entro lo stesso secondo restituisce di solito lo
+    stesso valore: in quel caso (il più frequente in CI) si ripiega su un valore
+    inventato, e il test prova il confronto di Purgio con la SELECT, non il cambio
+    reale lato server.
     """
     folder = "PurgioUV"
+    if client.folder_exists(folder):  # resto di una run interrotta su un server persistente
+        client.delete_folder(folder)
     client.create_folder(folder)
     try:
         add(client, folder, raw_msg(1))
@@ -281,7 +286,8 @@ def test_uidvalidity_mismatch_moves_nothing(client, backend):
         assert mids(client, folder) == ["<it1@purgio.test>"]
         assert mids(client, "Trash") == []
     finally:
-        client.delete_folder(folder)
+        with contextlib.suppress(Exception):  # non coprire l'errore del test
+            client.delete_folder(folder)
 
 
 def test_message_deleted_between_scan_and_backup_fetch(client, backend, archive):
