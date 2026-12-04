@@ -219,3 +219,29 @@ src/purgio/
   cli.py     riga di comando
   gui/       interfaccia PySide6 (da fare)
 ```
+
+## Test
+
+```sh
+uv run pytest
+```
+
+I test di integrazione (`tests/test_integration.py`: scan → backup → trash → undo, con e
+senza MOVE, UIDVALIDITY cambiato, messaggio cancellato tra scan e FETCH del backup, restore) girano
+contro un server IMAP vero e **vengono saltati se non risponde**. In CI è un service
+container [GreenMail](https://greenmail-mail-test.github.io/greenmail/). In locale:
+
+```sh
+docker run --rm -p 3143:3143 \
+    -e GREENMAIL_OPTS='-Dgreenmail.setup.test.imap -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=purgio:secret@localhost' \
+    greenmail/standalone:2.1.3
+uv run pytest -m integration -v     # solo quelli di integrazione
+uv run pytest -m "not integration"  # tutto il resto
+```
+
+Server, porta e credenziali si cambiano con `PURGIO_TEST_IMAP_HOST`, `_PORT`, `_USER`,
+`_PASSWORD`, `_SSL`. **I test svuotano INBOX, Sent e Trash** della casella di prova: non
+puntarli mai a una casella vera. Due protezioni: un host non di loopback viene rifiutato
+salvo `PURGIO_TEST_IMAP_ALLOW_REMOTE=1`, e se una di quelle cartelle contiene messaggi il
+cui Message-ID non finisce in `@purgio.test` i test falliscono senza cancellare nulla. Con `PURGIO_TEST_IMAP_REQUIRED=1` (impostato in CI) un
+server mancante fa fallire i test invece di saltarli.
