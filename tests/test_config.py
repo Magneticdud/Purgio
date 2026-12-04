@@ -201,6 +201,13 @@ def test_complete_cli_picks_rules_of_matching_account(tmp_path):
     r = rules_for(tmp_path, TWO + RULES, requested=None, cli_vals=other)
     assert "socio@ditta.it" not in r.whitelist  # nessun account corrisponde: solo globali
     assert "*@cliente.it" in r.whitelist
+    # nemmeno l'unico account o il predefinito: le sue liste non vanno su un'altra casella
+    one = ONE + RULES
+    r = rules_for(tmp_path, 'default_account = "lavoro"\n' + one, None, other)
+    assert "socio@ditta.it" not in r.whitelist
+    same = dict(full, host="IMAPPRO.zoho.eu", user="a@example.com")
+    r = rules_for(tmp_path, one, None, same)  # host confrontato senza maiuscole
+    assert "socio@ditta.it" in r.whitelist
 
 
 def test_rules_only_file_works_with_complete_cli(tmp_path):
@@ -236,6 +243,10 @@ def test_complete_cli_without_rules_still_ignores_broken_file(tmp_path):
         ('[rules]\nredlist = ["a@b.it"]\n[rules.keep_last]\n"a@b.it" = 3\n', "sia in"),
         ('[account.x.rules]\nredlist = ["nope"]\n', r"\[account\.x\.rules\]"),
         ("rules = 3\n", "tabella"),
+        ("[rules]\nprotected_keywords = []\n", "vuoto"),
+        ("[rules]\nmin_size_mb = nan\n", "finito"),
+        ("[rules]\nmin_size_mb = inf\n", "finito"),
+        ('[rules.keep_last]\n"A@x.it" = 1\n"a@x.it" = 2\n', "due volte"),
     ],
 )
 def test_invalid_rules_are_refused(tmp_path, text, error):

@@ -74,7 +74,12 @@ GENERIC_BRANDS = frozenset({"yahoo", "ymail", "hotmail", "outlook", "live", "msn
 def is_generic_domain(domain: str) -> bool:
     domain = domain.lower()
     labels = domain.split(".")
-    return domain in GENERIC_DOMAINS or (len(labels) <= 3 and labels[0] in GENERIC_BRANDS)
+    if domain in GENERIC_DOMAINS:
+        return True
+    # yahoo.it, hotmail.com, hotmail.co.uk, yahoo.com.br; non outlook.azienda.it
+    return labels[0] in GENERIC_BRANDS and (
+        len(labels) == 2 or (len(labels) == 3 and labels[1] in ("co", "com"))
+    )
 
 
 def normalize_pattern(pattern: str) -> str:

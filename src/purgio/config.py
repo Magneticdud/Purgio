@@ -32,6 +32,7 @@ tutti gli account, ``[account.NOME.rules]`` la completa per un account::
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -149,6 +150,8 @@ def _number(where: str, key: str, value: object, minimum: int, integer: bool) ->
     if isinstance(value, bool) or not isinstance(value, ok):
         kind = "un numero intero" if integer else "un numero"
         raise ConfigError(f"{where} {key} deve essere {kind}")
+    if not math.isfinite(value):
+        raise ConfigError(f"{where} {key} deve essere un numero finito")
     if value < minimum:
         raise ConfigError(f"{where} {key} deve essere almeno {minimum}: {value}")
     return value
@@ -184,6 +187,12 @@ def parse_rules(raw: object, where: str) -> dict:
             words = [w.strip() for w in _strings(where, key, raw[key])]
             if not all(words):
                 raise ConfigError(f"{where} {key}: parola vuota")
+            if key == "protected_keywords" and not words:
+                # disattiverebbe in silenzio la protezione di fatture, contratti…
+                raise ConfigError(
+                    f"{where} protected_keywords è vuoto: indica almeno una parola "
+                    "(per aggiungerne usa add_protected_keywords)"
+                )
             out[key] = words
     for key in RULE_LIST_KEYS:
         if key in raw:
@@ -194,10 +203,12 @@ def parse_rules(raw: object, where: str) -> dict:
         table = raw[key]
         if not isinstance(table, dict):
             raise ConfigError(f'{where} {key} deve essere una tabella ("indirizzo" = numero)')
-        out[key] = {
-            _pattern(where, key, p): _number(where, f"{key} «{p}»", n, 1, True)
-            for p, n in table.items()
-        }
+        out[key] = {}
+        for p, n in table.items():
+            norm = _pattern(where, key, p)
+            if norm in out[key]:
+                raise ConfigError(f"{where} {key}: «{norm}» compare due volte")
+            out[key][norm] = _number(where, f"{key} «{p}»", n, 1, True)
     seen: dict[str, str] = {}
     for key in (*RULE_LIST_KEYS, *RULE_TABLE_KEYS):
         for p in out.get(key, ()):
@@ -211,8 +222,8 @@ def build_rules(global_rules: dict, account_rules: dict, where: str = "") -> Rul
 
     I numeri e ``protected_keywords`` dell'account sostituiscono quelli globali; gli
     elenchi (lista bianca/rossa, parole aggiunte) e le tabelle si sommano, e per lo stesso
-    indirizzo vince l'account. Un indirizzo spostato dall'account in un'altra lista lascia
-    quella globale.
+    indirizzo vince l'account, anche se lo mette in un'altra lista (es. dalla lista bianca
+    globale alla sua lista rossa).
     """
     merged = {**global_rules, **account_rules}
     keywords = list(merged.get("protected_keywords", DEFAULT_PROTECTED_KEYWORDS))
@@ -310,7 +321,7 @@ def resolve(
     accounts, default, global_rules = load_config(path)
     if complete and requested is None:
         # qui si arriva solo per le regole: l'account serve solo a trovare le sue
-        acc = _account_for_rules(accounts, default, out)
+        acc = _account_for_rules(accounts, out)
         account_rules = acc.rules if acc else {}
         out["rules"] = build_rules(global_rules, account_rules, str(path))
         return _finish(out)
@@ -328,26 +339,20 @@ def resolve(
     return _finish(out)
 
 
-def _account_for_rules(
-    accounts: dict[str, Account], default: str | None, cli: dict[str, object]
-) -> Account | None:
+def _account_for_rules(accounts: dict[str, Account], cli: dict[str, object]) -> Account | None:
     """Account le cui regole valgono quando host/utente arrivano tutti da riga di comando.
 
-    Quello con lo stesso host e utente; altrimenti il predefinito o l'unico; altrimenti
-    nessuno (valgono solo le regole globali).
+    Solo quello con lo stesso host e utente: le liste di un account non devono finire su
+    un'altra casella. Se nessuno (o più d'uno) corrisponde, valgono solo le regole globali.
     """
+    host = str(cli.get("host")).lower()
+    user = str(cli.get("user")).lower()
     same = [
         a
         for a in accounts.values()
-        if a.host == cli.get("host") and (a.user or "").lower() == str(cli.get("user")).lower()
+        if (a.host or "").lower() == host and (a.user or "").lower() == user
     ]
-    if len(same) == 1:
-        return same[0]
-    if default is not None and default in accounts:
-        return accounts[default]
-    if len(accounts) == 1:
-        return next(iter(accounts.values()))
-    return None
+    return same[0] if len(same) == 1 else None
 
 
 def _flags(keys: list[str]) -> str:

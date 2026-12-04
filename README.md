@@ -150,15 +150,19 @@ uv run purgio trash --yes        # procede davvero (backup verificato, poi Cesti
   dicono di cestinarlo. Se una regola dice "non ancora" (es. `delete_after_days = 730`
   per un messaggio di un anno), vince anche sulla regola base.
 - `[account.NOME.rules]` completa `[rules]`: numeri e `protected_keywords` sostituiscono
-  quelli globali, liste e tabelle si sommano (per lo stesso indirizzo vince l'account).
+  quelli globali, liste e tabelle si sommano. Per lo stesso indirizzo vince l'account,
+  anche se lo sposta in un'altra lista (es. dalla lista bianca globale alla sua lista
+  rossa). `protected_keywords` vuoto è rifiutato: la stella resterebbe l'unica protezione.
 - `plan` raggruppa per **dominio** (domini aziendali) o per **indirizzo** (Gmail, Libero,
   Outlook e gli altri provider generici), dal gruppo che libera più spazio. Mostra anche
   quanti messaggi sono protetti e quanti in lista bianca. Non ha `--yes`: non modifica
   mai nulla.
 - `plan` e `trash` leggono il file **anche** se `--host`, `--user` e `--to` sono tutti
   dati (per le regole), e un file illeggibile li ferma: una lista bianca ignorata farebbe
-  proporre proprio i messaggi da tenere. Le regole dell'account sono quelle dell'account
-  scelto, o di quello con lo stesso host e utente.
+  proporre proprio i messaggi da tenere. Valgono le regole dell'account scelto (con
+  `--account`, `default_account` o perché è l'unico); se host, utente e archivio sono tutti
+  da riga di comando, quelle dell'account con lo stesso host e utente, altrimenti solo
+  `[rules]`.
 
 ## Tornare indietro: `purgio runs`, `undo`, `restore`
 

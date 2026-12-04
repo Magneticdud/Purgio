@@ -238,6 +238,8 @@ def test_generic_domains():
     assert is_generic_domain("gmail.com") and is_generic_domain("Yahoo.it")
     assert is_generic_domain("hotmail.co.uk") and is_generic_domain("libero.it")
     assert not is_generic_domain("ditta.it") and not is_generic_domain("live-events.com")
+    assert not is_generic_domain("outlook.azienda.it") and not is_generic_domain("live.ditta.com")
+    assert is_generic_domain("yahoo.com.br")
 
 
 def test_group_plan_by_domain_or_address_sorted_by_size():
