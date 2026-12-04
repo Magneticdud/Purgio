@@ -12,6 +12,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from purgio import __version__
+from purgio.config import ConfigError, resolve
 from purgio.core.analysis import by_correspondent, human_size, largest
 from purgio.core.models import Direction, MessageInfo
 
@@ -390,15 +391,24 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 1 if res.invalid else 0
 
 
+TO_HELP = "cartella dell'archivio (backup); default: `archive` dell'account nel file"
+
+
+def add_account_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--account", help="account del file di configurazione (config.toml)")
+    p.add_argument("--config", type=Path, help="percorso del file di configurazione")
+    p.add_argument("--host", help="es. imap.zoho.eu")
+    p.add_argument("--user", help="indirizzo email / utente IMAP")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="purgio", description=__doc__)
     p.add_argument("--version", action="version", version=f"purgio {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     account = argparse.ArgumentParser(add_help=False)
-    account.add_argument("--host", required=True, help="es. imap.zoho.eu")
-    account.add_argument("--port", type=int, default=993)
-    account.add_argument("--user", required=True, help="indirizzo email / utente IMAP")
+    add_account_options(account)
+    account.add_argument("--port", type=int, help="default 993")
     account.add_argument("--no-sent", action="store_true", help="ignora la posta inviata")
     account.add_argument(
         "--save-password", action="store_true", help="salva la password nel portachiavi"
@@ -414,7 +424,9 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[account],
         help="salva INBOX e Inviata come .eml in una cartella (non modifica la casella)",
     )
-    backup.add_argument("--to", required=True, help="cartella dell'archivio, es. la share del NAS")
+    backup.add_argument(
+        "--to", help="cartella dell'archivio, es. la share del NAS (o `archive` nel file)"
+    )
     backup.add_argument(
         "--months", type=int, default=0, help="solo gli ultimi N mesi (default: tutto)"
     )
@@ -426,7 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[account],
         help="sposta nel Cestino i messaggi vecchi e pesanti, dopo averli salvati",
     )
-    trash.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    trash.add_argument("--to", help=TO_HELP)
     trash.add_argument("--min-size-mb", type=float, default=20, help="default 20")
     trash.add_argument("--older-than-days", type=int, default=365, help="default 365")
     trash.add_argument("--target-gb", type=float, help="fermati dopo aver liberato N GB")
@@ -437,9 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     runs = sub.add_parser(
         "runs", help="elenca le esecuzioni di «trash» (solo indice locale, non si collega)"
     )
-    runs.add_argument("--host", required=True, help="es. imap.zoho.eu")
-    runs.add_argument("--user", required=True, help="indirizzo email / utente IMAP")
-    runs.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    add_account_options(runs)
+    runs.add_argument("--to", help=TO_HELP)
     runs.set_defaults(func=cmd_runs)
 
     undo = sub.add_parser(
@@ -448,7 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="riporta dal Cestino alla cartella d'origine i messaggi di un'esecuzione",
     )
     undo.add_argument("run_id", help="l'esecuzione da annullare (vedi «purgio runs»)")
-    undo.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    undo.add_argument("--to", help=TO_HELP)
     undo.add_argument("--show", type=int, default=30, help="righe di anteprima")
     undo.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
     undo.set_defaults(func=cmd_undo)
@@ -463,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument(
         "--folder", help="cartella di destinazione (default: quella d'origine del messaggio)"
     )
-    restore.add_argument("--to", required=True, help="cartella dell'archivio (backup)")
+    restore.add_argument("--to", help=TO_HELP)
     restore.add_argument("--show", type=int, default=30, help="righe di anteprima")
     restore.add_argument(
         "--yes", action="store_true", help="procedi davvero (senza: solo anteprima)"
@@ -472,8 +483,26 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def apply_config(args: argparse.Namespace) -> None:
+    """Completa host/user/port/to col file di configurazione; la riga di comando vince."""
+    cli = {"host": args.host, "user": args.user}
+    # Non tutti i comandi hanno --to (scan) o --port (runs): si risolve solo ciò che esiste.
+    for opt, key in (("to", "archive"), ("port", "port")):
+        if hasattr(args, opt):
+            cli[key] = getattr(args, opt)
+    out = resolve(cli, args.account, args.config)
+    for opt, key in (("host", "host"), ("user", "user"), ("to", "archive"), ("port", "port")):
+        if key in out:
+            setattr(args, opt, out[key])
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        apply_config(args)
+    except ConfigError as e:
+        print(f"Errore: {e}", file=sys.stderr)
+        return 2
     return args.func(args)
 
 
