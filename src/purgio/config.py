@@ -82,12 +82,25 @@ def load_accounts(path: Path) -> tuple[dict[str, Account], str | None]:
                 f"{path}: [account.{name}] chiavi sconosciute: {', '.join(sorted(bad))}"
             )
         for key in ("host", "user", "archive"):
-            if key in raw and not (isinstance(raw[key], str) and raw[key]):
+            if key not in raw:
+                continue
+            if not isinstance(raw[key], str):
                 raise ConfigError(f"{path}: [account.{name}] {key} deve essere una stringa")
+            if not raw[key].strip():
+                raise ConfigError(f"{path}: [account.{name}] {key} è vuoto")
         port = raw.get("port")
         if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
             raise ConfigError(f"{path}: [account.{name}] port deve essere un numero")
-        accounts[name] = Account(name, raw.get("host"), raw.get("user"), port, raw.get("archive"))
+        if port is not None and not 1 <= port <= 65535:
+            raise ConfigError(f"{path}: [account.{name}] port fuori intervallo (1-65535): {port}")
+        archive = raw.get("archive")
+        if archive is not None:
+            # un percorso relativo vale rispetto alla cartella del file, non a quella corrente
+            archive_path = Path(archive).expanduser()
+            if not archive_path.is_absolute():
+                archive_path = path.parent / archive_path
+            archive = str(archive_path)
+        accounts[name] = Account(name, raw.get("host"), raw.get("user"), port, archive)
 
     default = data.get("default_account")
     if default is not None and not isinstance(default, str):
@@ -135,13 +148,15 @@ def resolve(
     complete = all(cli.get(k) for k in needed)
     out = dict(cli)
     if complete and requested is None:
+        if explicit_path and not path.is_file():
+            raise ConfigError(f"File di configurazione non trovato: {path}")
         return _finish(out)
     if not path.is_file():
         if requested is not None or explicit_path:
             raise ConfigError(f"File di configurazione non trovato: {path}")
         missing = [k for k in needed if not cli.get(k)]
         raise ConfigError(
-            f"Mancano {', '.join('--' + ('to' if k == 'archive' else k) for k in missing)}: "
+            f"Mancano {_flags(missing)}: "
             f"passali da riga di comando oppure crea {path} (vedi README)"
         )
     accounts, default = load_accounts(path)
@@ -152,10 +167,14 @@ def resolve(
     missing = [k for k in needed if not out.get(k)]
     if missing:
         raise ConfigError(
-            f"Account «{acc.name}»: mancano {', '.join(missing)} "
-            f"(né in {path} né da riga di comando)"
+            f"Account «{acc.name}»: mancano {_flags(missing)} (né in {path} né da riga di comando)"
         )
     return _finish(out)
+
+
+def _flags(keys: list[str]) -> str:
+    """Nomi delle opzioni da riga di comando per i campi mancanti (archive → --to)."""
+    return ", ".join("--" + ("to" if k == "archive" else k) for k in keys)
 
 
 def _finish(values: dict[str, object]) -> dict[str, object]:

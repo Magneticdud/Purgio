@@ -179,12 +179,14 @@ archive = "/mnt/nas/casa"
 - Le opzioni da riga di comando **vincono sempre** sul file (`--account lavoro --to /altra`
   usa host e utente di «lavoro» ma l'archivio indicato). Se `--host`, `--user` e `--to`
   sono tutte date, il file non viene nemmeno letto.
+- Un `archive` relativo vale rispetto alla cartella del file di configurazione; `~` è
+  espanso.
 - **La password non va nel file**: resta nel portachiavi (`--save-password`) o in
   `PURGIO_PASSWORD`. Una chiave `password` nel file è rifiutata con un errore.
 - Le sezioni `[rules]` e `[account.NOME.rules]` sono riservate alle regole di pulizia
   (lista bianca/rossa, scadenze: in arrivo) e per ora vengono ignorate.
 
-Con il file, gli esempi qui sotto si riducono a `purgio backup`, `purgio runs --account casa`.
+Con il file, gli esempi più sopra si riducono a `purgio backup`, `purgio runs --account casa`.
 
 Opzioni utili: `--months 12`, `--top 50`, `--no-sent`, `--save-password` (salva la
 password nel portachiavi di sistema). In alternativa la password può essere passata con la

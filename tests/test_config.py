@@ -104,7 +104,7 @@ def test_complete_cli_ignores_broken_file(tmp_path):
 
 def test_incomplete_account_reports_missing(tmp_path):
     text = '[account.x]\nhost = "h"\nuser = "u"\n'
-    with pytest.raises(ConfigError, match="mancano archive"):
+    with pytest.raises(ConfigError, match="mancano --to"):
         resolve(dict(EMPTY), None, write(tmp_path, text))
     out = resolve(dict(EMPTY, archive="/a"), None, write(tmp_path, text))
     assert out["archive"] == "/a"
@@ -159,3 +159,28 @@ def test_main_reports_config_error(tmp_path, capsys):
     code = cli.main(["scan", "--config", str(tmp_path / "no.toml")])
     assert code == 2
     assert "Errore:" in capsys.readouterr().err
+
+
+def test_explicit_missing_config_is_reported_even_with_complete_cli(tmp_path):
+    full = {"host": "h", "user": "u", "archive": "/a", "port": None}
+    with pytest.raises(ConfigError, match="non trovato"):
+        resolve(full, None, tmp_path / "no.toml")
+
+
+def test_empty_values_and_port_range(tmp_path):
+    with pytest.raises(ConfigError, match="host è vuoto"):
+        load_accounts(write(tmp_path, '[account.x]\nhost = ""\n'))
+    with pytest.raises(ConfigError, match="fuori intervallo"):
+        load_accounts(write(tmp_path, "[account.x]\nport = 70000\n"))
+    with pytest.raises(ConfigError, match="fuori intervallo"):
+        load_accounts(write(tmp_path, "[account.x]\nport = 0\n"))
+
+
+def test_relative_archive_is_relative_to_config_file(tmp_path, monkeypatch):
+    sub = tmp_path / "conf"
+    sub.mkdir()
+    monkeypatch.chdir(tmp_path)
+    accounts, _ = load_accounts(write(sub, '[account.x]\narchive = "posta"\n'))
+    assert accounts["x"].archive == str(sub / "posta")
+    accounts, _ = load_accounts(write(sub, '[account.x]\narchive = "/abs/posta"\n'))
+    assert accounts["x"].archive == "/abs/posta"
