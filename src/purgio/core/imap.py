@@ -15,7 +15,7 @@ from email.header import decode_header, make_header
 from imapclient import IMAPClient
 from imapclient.response_types import Address, Envelope
 
-from purgio.core.backend import MoveError
+from purgio.core.backend import AppendError, MoveError
 from purgio.core.models import Direction, MessageInfo
 
 FETCH_BATCH = 500
@@ -133,7 +133,12 @@ class ImapBackend:
         wanted = {m for m in message_ids if m}
         uids: set[int] = set()
         for mid in sorted(wanted):
-            uids.update(self.client.search(["HEADER", "Message-ID", mid]))
+            try:
+                uids.update(self.client.search(["HEADER", "Message-ID", mid]))
+            except IMAPClient.AbortError:
+                raise  # connessione caduta
+            except IMAPClient.Error:
+                continue  # ricerca rifiutata (es. caratteri non ASCII): risulta non trovato
         found: dict[str, list[tuple[int, int]]] = {}
         if uids:
             data = self._fetch(folder, sorted(uids), [b"ENVELOPE", b"RFC822.SIZE"])
@@ -148,7 +153,15 @@ class ImapBackend:
         self, folder: str, raw: bytes, flags: Sequence[str] = (), when: datetime | None = None
     ) -> None:
         """Aggiunge un messaggio a `folder` con i flag e la data (INTERNALDATE) indicati."""
-        self.client.append(folder, raw, flags=tuple(flags), msg_time=when)
+        if when is not None and when.tzinfo is None:
+            # imapclient userebbe il fuso di oggi: con l'ora legale sbaglierebbe di un'ora.
+            when = when.astimezone()
+        try:
+            self.client.append(folder, raw, flags=tuple(flags), msg_time=when)
+        except IMAPClient.AbortError:
+            raise
+        except IMAPClient.Error as e:
+            raise AppendError(str(e)) from e
 
     def _fetch(self, folder: str, uids: Sequence[int], items: list[bytes]) -> dict:
         """FETCH tollerante: riprova, poi divide il blocco per isolare il messaggio rotto.

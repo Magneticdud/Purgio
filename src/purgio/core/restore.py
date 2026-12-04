@@ -25,13 +25,12 @@ from email.utils import parsedate_to_datetime
 from itertools import groupby
 from pathlib import Path
 
-from purgio.core.backend import MoveError
+from purgio.core.backend import AppendError, MoveError
 from purgio.core.backup import Archive, MoveRecord
 from purgio.core.cleanup import MOVE_BATCH
 
 UNDO = "undo"
 RESTORE = "restore"
-ALREADY_THERE = "già presente"
 # Flag che APPEND non può o non deve impostare.
 SKIP_FLAGS = frozenset({"\\recent", "\\deleted"})
 
@@ -88,17 +87,13 @@ def undo_run(
         uidvalidity, in_trash = backend.find_by_message_id(trash, mids)
         todo: list[tuple[MoveRecord, int]] = []
         used: set[int] = set()
+        # Quante copie di ogni Message-ID sono già nella cartella: tante quante ne
+        # mancherebbero, si considerano già al loro posto. Non si registrano come rimesse
+        # a posto (il messaggio resta nel Cestino): un undo successivo le ricontrolla.
+        spare = {mid: len(found) for mid, found in present.items()}
         for m in group:
-            if m.message_id in present:
-                archive.record_restore(
-                    journal_id,
-                    UNDO,
-                    folder,
-                    move_id=m.id,
-                    sha256=m.sha256,
-                    message_id=m.message_id,
-                    note=ALREADY_THERE,
-                )
+            if spare.get(m.message_id, 0) > 0:
+                spare[m.message_id] -= 1
                 result.already_there.append(m)
                 continue
             uid = _pick(in_trash.get(m.message_id, []), m.size, used)
@@ -262,37 +257,40 @@ def restore_items(
     result = RestoreResult()
     done_moves = archive.restored_move_ids()
     done_copies = archive.restored_copies()
-    unique: dict[tuple[str, str], RestoreItem] = {}
+    # Stesso contenuto verso la stessa cartella: un solo APPEND, ma ogni spostamento
+    # (move_id) che rappresenta viene registrato.
+    groups: dict[tuple[str, str], list[RestoreItem]] = {}
     for it in items:
-        unique.setdefault((it.sha256, it.folder), it)
-    total = len(unique)
+        same = groups.setdefault((it.sha256, it.folder), [])
+        if not any(o.move_id == it.move_id for o in same):  # input ripetuto
+            same.append(it)
+    total = len(groups)
 
-    key = lambda it: it.folder  # noqa: E731
-    for folder, group in groupby(sorted(unique.values(), key=key), key=key):
-        todo = []
-        for it in group:
-            if (it.move_id is not None and it.move_id in done_moves) or (
-                it.sha256,
-                folder,
-            ) in done_copies:
-                result.already_restored.append(it)
-            else:
-                todo.append(it)
+    def already_done(it: RestoreItem) -> bool:
+        if it.move_id is not None:
+            # Per i messaggi di un'esecuzione conta solo il loro spostamento: lo stesso
+            # contenuto può essere stato rimesso e poi cestinato di nuovo.
+            return it.move_id in done_moves
+        # File indicati a mano: senza Message-ID il registro è l'unico controllo possibile.
+        return not it.message_id and (it.sha256, it.folder) in done_copies
+
+    by_folder = sorted(groups.values(), key=lambda g: g[0].folder)
+    for folder, folder_groups in groupby(by_folder, key=lambda g: g[0].folder):
+        todo: list[list[RestoreItem]] = []
+        for same in folder_groups:
+            pending = [it for it in same if not already_done(it)]
+            result.already_restored += [it for it in same if already_done(it)]
+            if pending:
+                todo.append(pending)
         if not todo:
             continue
-        _, present = backend.find_by_message_id(folder, {it.message_id for it in todo})
-        for it in todo:
-            if it.message_id and it.message_id in present:
-                archive.record_restore(
-                    journal_id,
-                    RESTORE,
-                    folder,
-                    move_id=it.move_id,
-                    sha256=it.sha256,
-                    message_id=it.message_id,
-                    note=ALREADY_THERE,
-                )
-                result.already_there.append(it)
+        _, present = backend.find_by_message_id(folder, {g[0].message_id for g in todo})
+        spare = {mid: len(found) for mid, found in present.items()}
+        for same in todo:
+            it = same[0]
+            if it.message_id and spare.get(it.message_id, 0) >= len(same):
+                spare[it.message_id] -= len(same)
+                result.already_there += same
                 continue
             try:
                 raw = it.path.read_bytes()
@@ -302,15 +300,20 @@ def restore_items(
             if hashlib.sha256(raw).hexdigest() != it.sha256:
                 result.invalid.append((it, "il file non coincide più con l'hash salvato"))
                 continue
-            backend.append(folder, raw, it.flags, it.when)
-            archive.record_restore(
-                journal_id,
-                RESTORE,
-                folder,
-                move_id=it.move_id,
-                sha256=it.sha256,
-                message_id=it.message_id,
-            )
+            try:
+                backend.append(folder, raw, it.flags, it.when)
+            except AppendError as e:
+                result.invalid.append((it, f"rifiutato dal server: {e}"))
+                continue
+            for one in same:
+                archive.record_restore(
+                    journal_id,
+                    RESTORE,
+                    folder,
+                    move_id=one.move_id,
+                    sha256=one.sha256,
+                    message_id=one.message_id,
+                )
             result.restored.append(it)
             if progress:
                 progress(result, total)

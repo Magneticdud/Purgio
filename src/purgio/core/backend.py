@@ -17,6 +17,10 @@ class MoveError(RuntimeError):
     """Uno spostamento rifiutato prima di toccare la casella (UIDVALIDITY, capacità...)."""
 
 
+class AppendError(RuntimeError):
+    """Il server ha rifiutato di aggiungere un messaggio (cartella inesistente, quota...)."""
+
+
 class MailBackend(Protocol):
     def folder_for(self, direction: Direction) -> str | None:
         """Nome della cartella da analizzare (INBOX o Inviata), None se non trovata."""

@@ -127,9 +127,12 @@ uv run purgio restore /mnt/nas/posta/…/2024-05-06_070809_ab12….eml --host �
   e i flag (letto, risposto, stella…). Prima riverifica lo SHA-256 del file. I flag
   vengono salvati nell'indice solo dai backup fatti con questa versione in poi: i
   messaggi salvati prima tornano senza flag (cioè non letti).
+  Se il server rifiuta un messaggio (quota, cartella inesistente) lo segnala e prosegue.
 - **Niente duplicati**: un messaggio già presente nella cartella di destinazione (stesso
-  Message-ID) non viene aggiunto di nuovo, e ciò che è già stato rimesso a posto da un
-  `undo` o `restore` precedente (tabella `restores` dell'indice) viene saltato.
+  Message-ID) non viene aggiunto di nuovo (la sua copia nel Cestino resta lì), e ciò che
+  è già stato rimesso a posto da un `undo` o `restore` precedente (tabella `restores`
+  dell'indice) viene saltato. Più copie identiche dello stesso messaggio in
+  un'esecuzione tornano come una sola.
 - Anche `undo` e `restore` senza `--yes` mostrano solo un'anteprima.
 
 

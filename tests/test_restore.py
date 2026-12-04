@@ -254,7 +254,7 @@ def test_restore_works_without_move_or_uidplus(archive):
     [(folder, _raw, flags, when)] = client.appends
     assert folder == "INBOX"
     assert sorted(flags) == ["$Forwarded", "\\Seen"]
-    assert when == datetime(2023, 1, 2, 3, 4, 5)
+    assert when == datetime(2023, 1, 2, 3, 4, 5).astimezone()  # fuso di quel giorno
 
 
 def test_undo_twice_does_not_duplicate(archive):
@@ -288,7 +288,7 @@ def test_undo_leaves_messages_already_in_origin(archive):
     assert client.contents("INBOX") == sorted([raw_msg(1), raw_msg(2)])
     assert client.contents(TRASH) == [raw_msg(1)]  # la copia nel Cestino resta lì
     [run] = archive.runs()
-    assert run.restored == 2
+    assert run.restored == 1  # quello rimasto nel Cestino non conta come rimesso a posto
 
 
 def test_undo_stops_if_trash_uidvalidity_changes(archive):
@@ -392,7 +392,7 @@ def test_restore_does_not_duplicate(archive):
     # secondo giro: niente di nuovo, nemmeno il messaggio senza Message-ID
     client.appends.clear()
     res = restore_items(backend, archive, items, "restore-2")
-    assert len(res.already_restored) == 3
+    assert (len(res.already_restored), len(res.already_there)) == (2, 1)
     assert client.appends == []
 
 
@@ -444,7 +444,7 @@ def test_restore_files_by_path(archive, tmp_path):
     res = restore_items(make_backend(client), archive, items, "restore-1")
     assert len(res.restored) == 2
     by_folder = {(f, raw): (flags, when) for f, raw, flags, when in client.appends}
-    assert by_folder[("INBOX", raw_msg(1))] == (("\\Seen",), WHEN)
+    assert by_folder[("INBOX", raw_msg(1))] == (("\\Seen",), WHEN.astimezone())
     flags, when = by_folder[("INBOX", outside.read_bytes())]
     assert flags == () and when.isoformat() == "2024-01-02T10:00:00+01:00"
 
@@ -542,3 +542,89 @@ def test_cli_restore(archive, cli_env, capsys):
     assert cli.main(["restore", "--run", "r1", *ACCOUNT, "--yes"]) == 0
     assert "già rimessi a posto" in capsys.readouterr().out
     assert client.contents("INBOX") == [raw_msg(1)]
+
+
+def test_message_trashed_again_can_be_restored_again(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    trash_run(archive, client, run_id="r1")
+    backend = make_backend(client)
+    undo_run(backend, archive, "r1", "undo-1")
+    trash_run(archive, client, run_id="r2")  # stesso messaggio, cestinato di nuovo
+    client.folders[TRASH]["msgs"].clear()
+
+    items, _ = items_for_run(archive, "r2")
+    res = restore_items(backend, archive, items, "restore-1")
+
+    assert len(res.restored) == 1
+    assert client.contents("INBOX") == [raw_msg(1)]
+
+
+def test_identical_copies_in_a_run_are_all_journaled(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    client.add("INBOX", raw_msg(1))  # doppia consegna: stessi byte, due UID
+    trash_run(archive, client)
+    client.folders[TRASH]["msgs"].clear()
+
+    items, _ = items_for_run(archive, "20261204-100000")
+    res = restore_items(make_backend(client), archive, items, "restore-1")
+
+    assert len(client.appends) == 1  # il doppione non viene ricreato
+    assert len(res.restored) == 1
+    [run] = archive.runs()
+    assert run.restored == 2
+
+
+def test_undo_counts_copies_already_in_origin(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    client.add("INBOX", raw_msg(1))
+    trash_run(archive, client)
+    client.add("INBOX", raw_msg(1))  # ne è tornata una sola
+
+    res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
+
+    assert (len(res.already_there), len(res.restored)) == (1, 1)
+    assert client.contents("INBOX") == [raw_msg(1)] * 2
+    assert client.contents(TRASH) == [raw_msg(1)]
+
+
+def test_append_refused_by_server_is_reported_and_not_journaled(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    client.add("INBOX", raw_msg(2))
+    trash_run(archive, client)
+    client.folders[TRASH]["msgs"].clear()
+    real_append = client.append
+
+    def append(folder, msg, flags=(), msg_time=None):
+        if b"m1" in msg:
+            raise imap_mod.IMAPClient.Error("APPEND failed: quota")
+        return real_append(folder, msg, flags, msg_time)
+
+    client.append = append
+    items, _ = items_for_run(archive, "20261204-100000")
+    res = restore_items(make_backend(client), archive, items, "restore-1")
+
+    assert len(res.restored) == 1
+    assert "quota" in res.invalid[0][1]
+    [run] = archive.runs()
+    assert run.restored == 1
+
+
+def test_refused_search_counts_as_not_found(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    trash_run(archive, client)
+    real_search = client.search
+
+    def search(criteria):
+        if criteria[0] == "HEADER":
+            raise imap_mod.IMAPClient.Error("BAD charset")
+        return real_search(criteria)
+
+    client.search = search
+    res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
+    assert len(res.not_found) == 1
+    assert client.commands == []
