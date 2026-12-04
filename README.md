@@ -1,0 +1,89 @@
+# Purgio
+
+Purgio ti aiuta a liberare spazio nella casella di posta via IMAP: trova i messaggi più
+pesanti e i mittenti/destinatari che occupano più spazio, e ti permette di eliminarli,
+archiviarli o creare regole per il futuro.
+
+Licenza: [AGPL-3.0-or-later](LICENSE).
+
+> [!CAUTION]
+> **Esclusione di responsabilità.** Purgio sposta ed elimina messaggi dalla tua casella di
+> posta. Il software è fornito **"così com'è", senza alcuna garanzia**, come previsto dagli
+> articoli 15 e 16 della licenza AGPL-3.0. L'autore **non si assume alcuna responsabilità**
+> per messaggi persi, eliminati o spostati per errore, nemmeno se Purgio dovesse cancellare
+> tutta la tua posta. Usalo a tuo rischio, fai un backup della casella prima di usarlo e
+> controlla sempre l'anteprima prima di applicare le azioni.
+
+## Cosa tocca e cosa no
+
+- Analizza e modifica **solo INBOX e la cartella della posta inviata**.
+- Le cartelle di archivio e tutte le altre cartelle **non vengono mai toccate** (a parte la
+  creazione di `Archivio/<ANNO>` quando archivi un messaggio).
+- "Elimina" significa **spostare nel Cestino**, mai cancellare definitivamente.
+- I messaggi con la stella (`\Flagged`) sono sempre protetti.
+
+## Come funziona (obiettivo)
+
+1. **Scansione** di INBOX e Inviata negli ultimi N mesi (default 6), solo metadati:
+   dimensione, data, mittente, destinatari, oggetto. I corpi non vengono scaricati.
+2. **Più grandi**: i singoli messaggi ordinati per dimensione.
+3. **Corrispondenti**: gli indirizzi raggruppati per spazio occupato, con ricevute, inviate
+   e non lette.
+4. Per ogni indirizzo puoi:
+   - eliminare i messaggi uno per uno o tutti insieme;
+   - archiviarli in `Archivio/<ANNO>`;
+   - metterlo in **whitelist**: non verrà più proposto;
+   - metterlo in **redlist**: i suoi messaggi andranno nel Cestino alla prossima esecuzione;
+   - (in seguito) "archivia sempre", "tieni solo le ultime N", "elimina dopo X giorni",
+     disiscrizione tramite `List-Unsubscribe`.
+5. Le azioni si accumulano in una coda e vengono applicate solo dopo la tua conferma, e
+   vengono registrate così da poterle annullare.
+
+Le regole sono salvate solo in locale.
+
+## Stato
+
+In sviluppo. Oggi c'è solo la scansione da riga di comando, **in sola lettura**: le
+cartelle vengono aperte in modalità readonly e nulla viene modificato.
+
+## Installazione (sviluppo)
+
+Serve [uv](https://docs.astral.sh/uv/).
+
+```sh
+git clone git@github.com:Magneticdud/Purgio.git
+cd Purgio
+uv sync
+uv run purgio scan --host imap.zoho.eu --user tu@example.com
+```
+
+Opzioni utili: `--months 12`, `--top 50`, `--no-sent`, `--save-password` (salva la
+password nel portachiavi di sistema). In alternativa la password può essere passata con la
+variabile d'ambiente `PURGIO_PASSWORD`.
+
+### Zoho Mail
+
+- Attiva l'accesso IMAP in *Impostazioni → Posta → POP/IMAP*.
+- Server: `imap.zoho.eu` (account europei), `imap.zoho.com` (resto del mondo);
+  per gli account con dominio personalizzato/aziendali `imappro.zoho.eu` / `imappro.zoho.com`.
+- Con l'autenticazione a due fattori serve una **password specifica per applicazione**
+  (*Sicurezza → Password specifiche per app*).
+- Su Zoho il Cestino non conta nella quota, quindi spostare lì i messaggi libera spazio
+  subito.
+
+## Sviluppo
+
+```sh
+uv run pytest
+uv run ruff check
+uv run ruff format
+```
+
+Struttura:
+
+```
+src/purgio/
+  core/      backend di posta (IMAP), modelli, analisi; nessuna dipendenza dalla GUI
+  cli.py     riga di comando
+  gui/       interfaccia PySide6 (da fare)
+```
