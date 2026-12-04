@@ -84,6 +84,29 @@ def test_to_message_from_envelope():
     assert m.flagged and m.seen
     assert m.size == 4096
     assert m.message_id == "<abc@example.com>"
+    assert m.correspondents == ("tizio@example.com",)
+
+
+def test_to_message_keeps_every_from_address():
+    """Con più indirizzi nel From contano tutti (la lista bianca deve vederli)."""
+    env = Envelope(
+        date=datetime(2026, 5, 1),
+        subject=b"x",
+        from_=(
+            Address(None, None, b"news", b"red.it"),
+            Address(None, None, b"Capo", b"Cliente.it"),
+        ),
+        sender=None,
+        reply_to=None,
+        to=None,
+        cc=None,
+        bcc=None,
+        in_reply_to=None,
+        message_id=None,
+    )
+    m = _to_message("INBOX", 1, 1, Direction.RECEIVED, {b"ENVELOPE": env})
+    assert m.sender == "news@red.it"
+    assert m.correspondents == ("news@red.it", "capo@cliente.it")
 
 
 class FlakyClient:
