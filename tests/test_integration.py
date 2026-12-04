@@ -216,7 +216,7 @@ def test_message_deleted_between_scan_and_fetch(client, backend, archive):
 
 
 def test_restore_from_backup_after_trash_emptied(client, backend, archive):
-    add(client, "INBOX", raw_msg(1), flags=["\\Flagged", "\\Seen"])
+    add(client, "INBOX", raw_msg(1), flags=["\\Answered", "\\Seen"])
     _msgs, _sel, result = trash_all(backend, archive)
     assert len(result.moved) == 1
     _empty(client, "Trash")  # il Cestino viene svuotato: undo non trova più niente
@@ -229,5 +229,5 @@ def test_restore_from_backup_after_trash_emptied(client, backend, archive):
     assert len(restored.restored) == 1 and not restored.invalid
     assert mids(client, "INBOX") == ["<it1@purgio.test>"]
     (again,) = backend.scan(Direction.RECEIVED, None)
-    assert {"\\Flagged", "\\Seen"} <= set(again.flags)
+    assert {"\\Answered", "\\Seen"} <= set(again.flags)
     assert again.date.year == 2020  # INTERNALDATE conservata
