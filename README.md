@@ -101,12 +101,16 @@ uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/p
   `--min-size-mb` e `--older-than-days` vincono sul file. La prima riga dell'anteprima
   dice quali regole sta usando (`Regole: [rules] + account «lavoro»`, oppure `solo
   [rules]`).
+  `plan` e `trash` accettano `--min-size-mb` da zero in su. Se specifichi
+  `--target-gb`, il valore deve corrispondere ad almeno un byte.
 - Restano sempre al loro posto i messaggi con la stella e quelli con parole come
   fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto
   (l'elenco si cambia nel file), **anche se sono in lista rossa**.
 - Con `--yes`: prima salva i messaggi nell'archivio, poi **riverifica l'hash di ogni
   copia** e sposta nel Cestino solo quelli verificati. Se l'UIDVALIDITY della cartella è
   cambiato si ferma.
+- Se il server rifiuta MOVE o COPY, `trash` e `undo` mostrano il motivo, saltano
+  il gruppo interessato e proseguono con gli altri. Il codice di uscita è 1.
 - Ogni spostamento viene registrato nell'indice locale (tabella `moves`), per poterlo
   annullare.
 
@@ -162,6 +166,10 @@ uv run purgio trash --yes        # procede davvero (backup verificato, poi Cesti
   se **tutti** i corrispondenti ne hanno una e tutte dicono di cestinarlo. Se una regola
   dice "non ancora" (es. `delete_after_days = 730` per un messaggio di un anno), vince
   anche sulla regola base.
+  Mettere il tuo indirizzo in lista bianca protegge solo la posta tra te e te.
+  Se scrivi a te stesso e a un indirizzo in lista rossa, il messaggio va nel Cestino,
+  salvo le protezioni per stella e parole chiave.
+  Per definire regole specifiche di un account devi indicare anche `user` nell'account.
 - `[account.NOME.rules]` completa `[rules]`: numeri e `protected_keywords` sostituiscono
   quelli globali, liste e tabelle si sommano. Per lo stesso indirizzo vince l'account,
   anche se lo sposta in un'altra lista (es. dalla lista bianca globale alla sua lista
@@ -225,7 +233,12 @@ uv run purgio restore /mnt/nas/posta/…/2024-05-06_070809_ab12….eml --host �
   `undo` la sua copia nel Cestino resta lì), e ciò che è già stato rimesso a posto da un
   `undo` o `restore` precedente (tabella `restores` dell'indice) viene saltato. Con
   `restore`, più copie identiche dello stesso messaggio in un'esecuzione tornano come
-  una sola; `undo` invece le riporta tutte, com'erano prima del `trash`.
+  una sola. Se una copia è già presente, non ne viene caricata un'altra.
+  Se a parità di Message-ID la dimensione dichiarata dal server è diversa, `restore`
+  scarica la copia in sola lettura e confronta lo SHA-256 con quello del backup.
+  Per un gruppo di copie identiche verifica lo SHA-256 anche a parità di dimensione.
+  Se non riesce a verificarla, segnala il problema e salta il gruppo.
+  `undo` invece riporta tutte le copie, com'erano prima del `trash`.
 - Anche `undo` e `restore` senza `--yes` mostrano solo un'anteprima.
 
 

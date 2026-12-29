@@ -17,6 +17,10 @@ class MoveError(RuntimeError):
     """Uno spostamento rifiutato prima di toccare la casella (UIDVALIDITY, capacità...)."""
 
 
+class MoveRejected(RuntimeError):
+    """Il server ha rifiutato MOVE o COPY per questo gruppo."""
+
+
 class FolderError(RuntimeError):
     """Una cartella che il server non lascia aprire (inesistente, senza permessi...)."""
 

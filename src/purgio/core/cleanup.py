@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import groupby
 
+from purgio.core.backend import MoveRejected
 from purgio.core.backup import Archive
 from purgio.core.models import MessageInfo
 
@@ -98,6 +99,7 @@ def select_candidates(
 
 @dataclass
 class TrashResult:
+    errors: list[str] = field(default_factory=list)
     moved: list[MessageInfo] = field(default_factory=list)
     unverified: list[MessageInfo] = field(default_factory=list)  # nessuna copia valida
     not_moved: list[MessageInfo] = field(default_factory=list)  # il server non li ha spostati
@@ -128,7 +130,12 @@ def move_to_trash(
         for i in range(0, len(verified), MOVE_BATCH):
             batch = verified[i : i + MOVE_BATCH]
             uidvalidity = batch[0][0].uidvalidity
-            moved = set(backend.move(folder, uidvalidity, [m.uid for m, _ in batch], trash))
+            try:
+                moved = set(backend.move(folder, uidvalidity, [m.uid for m, _ in batch], trash))
+            except MoveRejected as e:
+                result.errors.append(str(e))
+                result.not_moved.extend(m for m, _ in batch)
+                continue
             for m, digest in batch:
                 if m.uid in moved:
                     archive.record_move(run_id, m, digest, trash)

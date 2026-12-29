@@ -379,7 +379,8 @@ def test_undo_reports_messages_no_longer_in_trash(archive):
 
     res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
 
-    assert len(res.not_found) == 2
+    assert len(res.not_found) == 1
+    assert len(res.unsearchable) == 1
     assert res.restored == []
     assert client.commands == []
 
@@ -673,7 +674,7 @@ def test_restore_ignores_a_different_message_with_the_same_message_id(archive):
     assert client.contents("INBOX") == sorted([raw_msg(1, size=5000), other])
 
 
-def test_non_ascii_message_id_counts_as_not_found(archive):
+def test_non_ascii_message_id_is_unsearchable(archive):
     client = FakeIMAPClient()
     client.add("INBOX", raw_msg(1, mid="<\u00e8@example.com>"))
     client.add("INBOX", raw_msg(2))
@@ -681,7 +682,7 @@ def test_non_ascii_message_id_counts_as_not_found(archive):
 
     res = undo_run(make_backend(client), archive, "20261204-100000", "undo-1")
 
-    assert [m.message_id for m in res.not_found] == ["<\u00e8@example.com>"]
+    assert [m.message_id for m in res.unsearchable] == ["<\u00e8@example.com>"]
     assert [m.message_id for m in res.restored] == ["<m2@example.com>"]
 
 
@@ -712,3 +713,94 @@ def test_undo_with_missing_origin_folder_is_reported(archive, cli_env, capsys):
     assert "1 messaggi riportati" in captured.out
     assert client.contents("INBOX") == [raw_msg(1)]
     assert client.contents(TRASH) == [raw_msg(2)]  # resta nel Cestino, nessun traceback
+
+
+@pytest.mark.parametrize("command", ["move", "copy"])
+def test_undo_rejected_group(archive, cli_env, capsys, command):
+    client = cli_env
+    client.add("INBOX", raw_msg(1))
+    client.add("Sent", raw_msg(2))
+    trash_run(archive, client, "r1")
+    trash_run(archive, client, "r1", Direction.SENT)
+    if command == "copy":
+        client.capabilities = {"UIDPLUS"}
+    original = getattr(client, command)
+
+    def reject(uids, dest):
+        if dest == "INBOX":
+            raise imap_mod.IMAPClient.Error("quota exceeded")
+        return original(uids, dest)
+
+    setattr(client, command, reject)
+    assert cli.main(["undo", "r1", *ACCOUNT, "--yes"]) == 1
+    output = capsys.readouterr()
+    assert "quota exceeded" in output.err
+    assert "1 non spostati" in output.out
+    assert client.contents("Sent") == [raw_msg(2)]
+    assert client.contents(TRASH) == [raw_msg(1)]
+    assert archive.runs()[0].restored == 1
+
+
+def test_cli_unsearchable(archive, cli_env, capsys):
+    for mid in ("", "<è@example.com>"):
+        cli_env.add("INBOX", raw_msg(1, mid))
+    trash_run(archive, cli_env, "r1")
+    assert cli.main(["undo", "r1", *ACCOUNT, "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "2 senza Message-ID cercabile" in out
+    assert "restore --run r1" in out
+    assert "svuotato?" not in out
+
+
+@pytest.mark.parametrize("offset", [0, 100])
+def test_restore_partial_copies(archive, offset):
+    client = FakeIMAPClient()
+    for _ in range(2):
+        client.add("INBOX", raw_msg(1))
+    trash_run(archive, client, "r1")
+    client.add("INBOX", raw_msg(1))
+    fetch = client.fetch
+
+    def approximate(uids, items):
+        data = fetch(uids, items)
+        for row in data.values():
+            row[b"RFC822.SIZE"] += offset
+        return data
+
+    client.fetch = approximate
+    items, _ = items_for_run(archive, "r1")
+    res = restore_items(make_backend(client), archive, items, "restore")
+    assert res.already_there == items
+    assert not client.appends
+
+
+def test_restore_same_size_collision_for_group(archive):
+    client = FakeIMAPClient()
+    for _ in range(2):
+        client.add("INBOX", raw_msg(1))
+    trash_run(archive, client, "r1")
+    client.add("INBOX", raw_msg(2, mid="<m1@example.com>"))
+    items, _ = items_for_run(archive, "r1")
+    res = restore_items(make_backend(client), archive, items, "restore")
+    assert len(res.restored) == 1
+    assert raw_msg(1) in client.contents("INBOX")
+
+
+def test_restore_folder_lost_before_hash_check(archive):
+    client = FakeIMAPClient()
+    client.add("INBOX", raw_msg(1))
+    trash_run(archive, client, "r1")
+    client.add("INBOX", raw_msg(1, size=1))
+
+    def disappear(folder, readonly):
+
+        def reject(folder, readonly):
+            raise imap_mod.IMAPClient.Error("access denied")
+
+        client.on_select = reject
+
+    client.on_select = disappear
+    items, _ = items_for_run(archive, "r1")
+    res = restore_items(make_backend(client), archive, items, "restore")
+    assert "access denied" in res.invalid[0][1]
+    assert not client.appends

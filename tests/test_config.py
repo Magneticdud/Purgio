@@ -379,3 +379,19 @@ def test_rules_source_without_file(tmp_path, monkeypatch):
 def test_huge_days_are_a_config_error(tmp_path, text):
     with pytest.raises(ConfigError, match="al massimo 36500"):
         load_accounts(write(tmp_path, text))
+
+
+def test_account_rules_require_user(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[account.casa.rules]\nmin_size_mb = 10")
+    with pytest.raises(ConfigError, match="richiede user"):
+        load_accounts(path)
+
+
+@pytest.mark.parametrize("command", ["plan", "trash"])
+@pytest.mark.parametrize("option,value", [("--target-gb", "0"), ("--min-size-mb", "-1")])
+def test_invalid_size(command, option, value, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args([command, option, value])
+    assert exc.value.code == 2
+    assert option in capsys.readouterr().err

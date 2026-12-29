@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import math
 import os
 import sys
 from dataclasses import replace
@@ -299,7 +300,9 @@ def cmd_trash(args: argparse.Namespace) -> int:
         )
     if res.not_moved:
         print(f"{len(res.not_moved)} non spostati dal server.")
-    return 0
+    for why in res.errors:
+        print(f"Saltato: {why}.", file=sys.stderr)
+    return 1 if res.errors else 0
 
 
 def cmd_runs(args: argparse.Namespace) -> int:
@@ -380,6 +383,11 @@ def cmd_undo(args: argparse.Namespace) -> int:
         print(f"{len(res.already_there)} erano già nella cartella d'origine: lasciati stare.")
     if res.not_moved:
         print(f"{len(res.not_moved)} non spostati dal server.")
+    if res.unsearchable:
+        print(
+            f"{len(res.unsearchable)} senza Message-ID cercabile. "
+            f"Recuperali dal backup con «purgio restore --run {args.run_id}»."
+        )
     if res.not_found:
         print(
             f"{len(res.not_found)} non trovati nel Cestino (svuotato?). Si possono ricaricare "
@@ -481,10 +489,24 @@ def days(value: str) -> int:
     return n
 
 
+def min_size_mb(value: str) -> float:
+    n = float(value)
+    if not math.isfinite(n * 1024**2) or n < 0:
+        raise argparse.ArgumentTypeError("indica una dimensione finita maggiore o uguale a zero")
+    return n
+
+
+def target_gb(value: str) -> float:
+    n = float(value)
+    if not math.isfinite(n * 1024**3) or n * 1024**3 < 1:
+        raise argparse.ArgumentTypeError("indica un obiettivo finito di almeno un byte")
+    return n
+
+
 def add_rule_options(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--min-size-mb",
-        type=float,
+        type=min_size_mb,
         help="regola base: dimensione minima (default: min_size_mb nel file, altrimenti 20)",
     )
     p.add_argument(
@@ -494,7 +516,7 @@ def add_rule_options(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--target-gb",
-        type=float,
+        type=target_gb,
         help="limita solo la regola base: fermati dopo aver liberato N GB coi più pesanti "
         "(lista rossa e scadenze per indirizzo si applicano comunque e contano nel totale)",
     )
