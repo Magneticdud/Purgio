@@ -229,6 +229,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def report_move_problems(uncertain: int, not_moved: int) -> None:
+    if uncertain:
+        print(
+            f"{uncertain} con esito incerto, esclusi dal registro. "
+            "Controlla entrambe le cartelle prima di riprovare per evitare doppioni.",
+            file=sys.stderr,
+        )
+    if not_moved:
+        print(f"{not_moved} non spostati dal server.")
+
+
 def cmd_trash(args: argparse.Namespace) -> int:
     from purgio.core.backup import backup_messages
     from purgio.core.cleanup import move_to_trash
@@ -298,10 +309,9 @@ def cmd_trash(args: argparse.Namespace) -> int:
         print(
             f"{len(res.unverified)} lasciati al loro posto: copia nel backup assente o non valida."
         )
-    if res.not_moved:
-        print(f"{len(res.not_moved)} non spostati dal server.")
+    report_move_problems(len(res.uncertain), len(res.not_moved))
     for why in res.errors:
-        print(f"Saltato: {why}.", file=sys.stderr)
+        print(f"Errore: {why}.", file=sys.stderr)
     return 1 if res.errors else 0
 
 
@@ -381,8 +391,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
     )
     if res.already_there:
         print(f"{len(res.already_there)} erano già nella cartella d'origine: lasciati stare.")
-    if res.not_moved:
-        print(f"{len(res.not_moved)} non spostati dal server.")
+    report_move_problems(len(res.uncertain), len(res.not_moved))
     if res.unsearchable:
         print(
             f"{len(res.unsearchable)} senza Message-ID cercabile. "
@@ -394,7 +403,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
             f"dal backup con: purgio restore --run {args.run_id} …"
         )
     for why in res.folder_errors:
-        print(f"Saltato: {why}.", file=sys.stderr)
+        print(f"Errore: {why}.", file=sys.stderr)
     if res.error:
         print(
             f"Interrotto: {res.error}. Rilancia «purgio undo», oppure ricarica dal backup con "

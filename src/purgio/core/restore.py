@@ -42,6 +42,7 @@ class UndoResult:
     already_undone: list[MoveRecord] = field(default_factory=list)  # da un undo precedente
     unsearchable: list[MoveRecord] = field(default_factory=list)
     not_found: list[MoveRecord] = field(default_factory=list)  # non più nel Cestino
+    uncertain: list[MoveRecord] = field(default_factory=list)
     not_moved: list[MoveRecord] = field(default_factory=list)  # il server non li ha spostati
     folder_errors: list[str] = field(default_factory=list)  # cartelle non apribili
     error: str | None = None  # motivo per cui ci si è fermati (es. UIDVALIDITY cambiato)
@@ -123,7 +124,11 @@ def undo_run(
                 moved = set(backend.move(trash, uidvalidity, [uid for _m, uid in batch], folder))
             except MoveRejected as e:
                 result.folder_errors.append(str(e))
-                result.not_moved.extend(m for m, _ in batch)
+                for m, uid in batch:
+                    if uid in e.uncertain:
+                        result.uncertain.append(m)
+                    else:
+                        result.not_moved.append(m)
                 continue
             except MoveError as e:
                 result.error = str(e)
@@ -266,17 +271,10 @@ def _item_from_raw(path: Path, raw: bytes, folder: str) -> RestoreItem:
 
 
 def _existing_copy(
-    backend, group: list[RestoreItem], candidates: list[tuple[int, int]], used: set[int]
+    backend, item: RestoreItem, candidates: list[tuple[int, int]], used: set[int]
 ) -> int | None:
-    item = group[0]
     if not item.message_id:
         return None
-    # Una singola corrispondenza può far saltare tutto il gruppo di copie.
-    # In quel caso controlliamo i byte anche a parità di dimensione.
-    if len(group) == 1:
-        match = _pick(candidates, item.size, used)
-        if match is not None:
-            return match
     # RFC822.SIZE può essere approssimata. Verifica una copia alla volta con BODY.PEEK.
     for uid, _ in candidates:
         if uid in used:
@@ -337,7 +335,7 @@ def restore_items(
         for same in todo:
             it = same[0]
             try:
-                match = _existing_copy(backend, same, present.get(it.message_id, []), used_here)
+                match = _existing_copy(backend, it, present.get(it.message_id, []), used_here)
             except FolderError as e:
                 result.invalid.append((it, str(e)))
                 continue

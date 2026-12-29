@@ -18,7 +18,13 @@ class MoveError(RuntimeError):
 
 
 class MoveRejected(RuntimeError):
-    """Il server ha rifiutato MOVE o COPY per questo gruppo."""
+    """Spostamento fallito, con eventuali UID dall'esito parziale o incerto."""
+
+    def __init__(self, reason: str, uncertain: Sequence[int] = ()):
+        if uncertain:
+            reason += f" (UID da verificare: {', '.join(map(str, uncertain))})"
+        super().__init__(reason)
+        self.uncertain = frozenset(uncertain)
 
 
 class FolderError(RuntimeError):

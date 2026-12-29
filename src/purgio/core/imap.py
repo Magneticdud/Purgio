@@ -127,10 +127,34 @@ class ImapBackend:
         except IMAPClient.AbortError:
             raise
         except IMAPClient.Error as e:
-            raise MoveRejected(f"{folder} → {dest}: {e}") from e
-        if not move:
-            self.client.delete_messages(uids)
-            self.client.uid_expunge(uids)
+            reason = f"{folder} → {dest}: {e}"
+            if not move:
+                raise MoveRejected(reason) from e
+            # MOVE può fallire dopo aver spostato parte del gruppo. L'assenza
+            # dalla sorgente non prova da sola l'identità in destinazione.
+            try:
+                missing = self._missing_uids(uids)
+            except IMAPClient.AbortError:
+                raise
+            except IMAPClient.Error as check:
+                raise MoveRejected(f"{reason}, verifica fallita: {check}", uids) from e
+            if missing:
+                reason += ", MOVE parziale possibile, UID assenti in origine"
+            raise MoveRejected(reason, missing) from e
+        try:
+            if not move:
+                self.client.delete_messages(uids)
+                self.client.uid_expunge(uids)
+            return self._missing_uids(uids)
+        except IMAPClient.AbortError:
+            raise
+        except IMAPClient.Error as e:
+            step = "MOVE riuscito" if move else "COPY riuscita"
+            raise MoveRejected(
+                f"{folder} → {dest}: {step}, rimozione in origine non confermata: {e}", uids
+            ) from e
+
+    def _missing_uids(self, uids: list[int]) -> list[int]:
         still_there = set(self.client.search(["UID", ",".join(map(str, uids))]))
         return [u for u in uids if u not in still_there]
 

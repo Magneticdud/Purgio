@@ -804,3 +804,78 @@ def test_restore_folder_lost_before_hash_check(archive):
     res = restore_items(make_backend(client), archive, items, "restore")
     assert "access denied" in res.invalid[0][1]
     assert not client.appends
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("failure", ["move", "delete_messages", "uid_expunge", "search"])
+def test_partial_move_is_not_journaled(archive, undo, failure):
+    client = FakeIMAPClient()
+    backend = make_backend(client)
+    for n in (1, 2):
+        client.add("INBOX", raw_msg(n))
+    if undo:
+        trash_run(archive, client, "r1")
+    else:
+        messages = backend.scan(Direction.RECEIVED, None)
+        backup_messages(backend, archive, messages)
+
+    if failure in ("move", "search"):
+        move = client.move
+
+        def partial(uids, dest):
+            move(uids[:1], dest)
+            raise imap_mod.IMAPClient.Error("MOVE failed")
+
+        client.move = partial
+        if failure == "search":
+            search = client.search
+
+            def reject_uid(criteria):
+                if criteria[0] == "UID":
+                    raise imap_mod.IMAPClient.Error("SEARCH failed")
+                return search(criteria)
+
+            client.search = reject_uid
+    else:
+        client.capabilities = {"UIDPLUS"}
+
+        def reject(uids):
+            raise imap_mod.IMAPClient.Error("cleanup failed")
+
+        setattr(client, failure, reject)
+
+    if undo:
+        result = undo_run(backend, archive, "r1", "undo")
+        assert not result.restored and not archive.restored_move_ids()
+        errors = result.folder_errors
+    else:
+        result = move_to_trash(backend, archive, messages, TRASH, "r1")
+        assert not result.moved and not archive.moves("r1")
+        errors = result.errors
+    assert "failed" in errors[0]
+    if failure == "move":
+        assert [m.uid for m in result.uncertain] == [1]
+        assert [m.uid for m in result.not_moved] == [2]
+    else:
+        assert len(result.uncertain) == 2 and not result.not_moved
+        if failure == "search":
+            assert "SEARCH failed" in errors[0] and "MOVE failed" in errors[0]
+        else:
+            assert "COPY riuscita" in errors[0]
+            assert len(client.contents(TRASH)) == len(client.contents("INBOX")) == 2
+
+
+def test_restore_singleton_collision_after_duplicate_group(archive):
+    client = FakeIMAPClient()
+    a = raw_msg(1)
+    b = raw_msg(2, mid=header_mid(a))
+    assert len(a) == len(b)
+    for raw in (a, a, b):
+        client.add("INBOX", raw)
+    trash_run(archive, client, "r1")
+    for _ in range(2):
+        client.add("INBOX", a)
+    items, _ = items_for_run(archive, "r1")
+    result = restore_items(make_backend(client), archive, items, "restore")
+    assert len(result.restored) == 1
+    assert client.contents("INBOX") == sorted([a, a, b])

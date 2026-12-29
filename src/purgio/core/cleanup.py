@@ -102,6 +102,7 @@ class TrashResult:
     errors: list[str] = field(default_factory=list)
     moved: list[MessageInfo] = field(default_factory=list)
     unverified: list[MessageInfo] = field(default_factory=list)  # nessuna copia valida
+    uncertain: list[MessageInfo] = field(default_factory=list)
     not_moved: list[MessageInfo] = field(default_factory=list)  # il server non li ha spostati
 
     @property
@@ -134,7 +135,11 @@ def move_to_trash(
                 moved = set(backend.move(folder, uidvalidity, [m.uid for m, _ in batch], trash))
             except MoveRejected as e:
                 result.errors.append(str(e))
-                result.not_moved.extend(m for m, _ in batch)
+                for m, _ in batch:
+                    if m.uid in e.uncertain:
+                        result.uncertain.append(m)
+                    else:
+                        result.not_moved.append(m)
                 continue
             for m, digest in batch:
                 if m.uid in moved:
