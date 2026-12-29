@@ -25,7 +25,7 @@ from email.utils import parsedate_to_datetime
 from itertools import groupby
 from pathlib import Path
 
-from purgio.core.backend import AppendError, FolderError, MoveError
+from purgio.core.backend import AppendError, FolderError, MoveError, MoveRejected
 from purgio.core.backup import Archive, MoveRecord
 from purgio.core.cleanup import MOVE_BATCH
 
@@ -40,7 +40,9 @@ class UndoResult:
     restored: list[MoveRecord] = field(default_factory=list)
     already_there: list[MoveRecord] = field(default_factory=list)  # già nella cartella
     already_undone: list[MoveRecord] = field(default_factory=list)  # da un undo precedente
+    unsearchable: list[MoveRecord] = field(default_factory=list)
     not_found: list[MoveRecord] = field(default_factory=list)  # non più nel Cestino
+    uncertain: list[MoveRecord] = field(default_factory=list)
     not_moved: list[MoveRecord] = field(default_factory=list)  # il server non li ha spostati
     folder_errors: list[str] = field(default_factory=list)  # cartelle non apribili
     error: str | None = None  # motivo per cui ci si è fermati (es. UIDVALIDITY cambiato)
@@ -77,7 +79,10 @@ def undo_run(
     searchable = []
     for m in pending:
         # Senza Message-ID non c'è modo sicuro di riconoscerlo nel Cestino: resta il restore.
-        (searchable if m.message_id else result.not_found).append(m)
+        if m.message_id and m.message_id.isascii():
+            searchable.append(m)
+        else:
+            result.unsearchable.append(m)
 
     key = lambda m: (m.dest, m.folder)  # noqa: E731
     for (trash, folder), group in groupby(sorted(searchable, key=key), key=key):
@@ -117,6 +122,14 @@ def undo_run(
             batch = todo[i : i + MOVE_BATCH]
             try:
                 moved = set(backend.move(trash, uidvalidity, [uid for _m, uid in batch], folder))
+            except MoveRejected as e:
+                result.folder_errors.append(str(e))
+                for m, uid in batch:
+                    if uid in e.uncertain:
+                        result.uncertain.append(m)
+                    else:
+                        result.not_moved.append(m)
+                continue
             except MoveError as e:
                 result.error = str(e)
                 return result
@@ -257,6 +270,23 @@ def _item_from_raw(path: Path, raw: bytes, folder: str) -> RestoreItem:
     )
 
 
+def _existing_copy(
+    backend, item: RestoreItem, candidates: list[tuple[int, int]], used: set[int]
+) -> int | None:
+    if not item.message_id:
+        return None
+    # RFC822.SIZE può essere approssimata. Verifica una copia alla volta con BODY.PEEK.
+    for uid, _ in candidates:
+        if uid in used:
+            continue
+        found = next(backend.fetch_raw(item.folder, [uid]), None)
+        if found is None:
+            raise FolderError(f"{item.folder}: copia UID {uid} non verificabile")
+        if hashlib.sha256(found[1]).hexdigest() == item.sha256:
+            return uid
+    return None
+
+
 def restore_items(
     backend,
     archive: Archive,
@@ -304,15 +334,13 @@ def restore_items(
         used_here: set[int] = set()
         for same in todo:
             it = same[0]
-            # Contano solo le copie con la stessa dimensione del .eml: un messaggio diverso
-            # con lo stesso Message-ID (es. dalla mailing list) non lo sostituisce.
-            copies = [
-                uid
-                for uid, size in present.get(it.message_id, [])
-                if size == it.size and uid not in used_here
-            ]
-            if it.message_id and len(copies) >= len(same):
-                used_here.update(copies[: len(same)])
+            try:
+                match = _existing_copy(backend, it, present.get(it.message_id, []), used_here)
+            except FolderError as e:
+                result.invalid.append((it, str(e)))
+                continue
+            if match is not None:
+                used_here.add(match)
                 result.already_there += same
                 continue
             try:

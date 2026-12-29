@@ -101,13 +101,21 @@ uv run purgio trash --host imappro.zoho.eu --user tu@example.com --to /mnt/nas/p
   `--min-size-mb` e `--older-than-days` vincono sul file. La prima riga dell'anteprima
   dice quali regole sta usando (`Regole: [rules] + account «lavoro»`, oppure `solo
   [rules]`).
+  `plan` e `trash` accettano `--min-size-mb` da zero in su. Se specifichi
+  `--target-gb`, il valore deve corrispondere ad almeno un byte.
 - Restano sempre al loro posto i messaggi con la stella e quelli con parole come
   fattura, contratto, preventivo, ordine, PEC, ricevuta, bonifico, F24, DDT nell'oggetto
   (l'elenco si cambia nel file), **anche se sono in lista rossa**.
 - Con `--yes`: prima salva i messaggi nell'archivio, poi **riverifica l'hash di ogni
   copia** e sposta nel Cestino solo quelli verificati. Se l'UIDVALIDITY della cartella è
   cambiato si ferma.
-- Ogni spostamento viene registrato nell'indice locale (tabella `moves`), per poterlo
+- Se uno spostamento fallisce, `trash` e `undo` mostrano il motivo, proseguono con
+  gli altri gruppi e restituiscono codice 1. Dopo un MOVE rifiutato controllano
+  quali UID restano in origine. Quelli scomparsi hanno esito incerto, come le copie
+  create con COPY se la rimozione in origine non è confermata. Questi UID vengono
+  segnalati ed esclusi dal registro. Prima di riprovare verifica entrambe le cartelle
+  per evitare doppioni.
+- Ogni spostamento confermato viene registrato nell'indice locale (tabella `moves`), per poterlo
   annullare.
 
 ## Regole e anteprima: `purgio plan`
@@ -162,6 +170,10 @@ uv run purgio trash --yes        # procede davvero (backup verificato, poi Cesti
   se **tutti** i corrispondenti ne hanno una e tutte dicono di cestinarlo. Se una regola
   dice "non ancora" (es. `delete_after_days = 730` per un messaggio di un anno), vince
   anche sulla regola base.
+  Se il tuo indirizzo è in lista bianca e scrivi a te stesso e a un destinatario
+  in lista rossa, la copia ricevuta resta in INBOX perché sei il mittente.
+  Solo la copia in Inviata va nel Cestino, salvo stella e parole protette.
+  Per definire regole specifiche di un account devi indicare anche `user` nell'account.
 - `[account.NOME.rules]` completa `[rules]`: numeri e `protected_keywords` sostituiscono
   quelli globali, liste e tabelle si sommano. Per lo stesso indirizzo vince l'account,
   anche se lo sposta in un'altra lista (es. dalla lista bianca globale alla sua lista
@@ -219,13 +231,13 @@ uv run purgio restore /mnt/nas/posta/…/2024-05-06_070809_ab12….eml --host �
   fatti con questa versione in poi: i messaggi salvati prima tornano senza flag (cioè
   non letti).
   Se il server rifiuta un messaggio (quota, cartella inesistente) lo segnala e prosegue.
-- **Niente duplicati**: un messaggio già presente nella cartella di destinazione (stesso
-  Message-ID **e stessa dimensione**; un messaggio diverso con lo stesso Message-ID, come
-  la copia arrivata da una mailing list, non conta) non viene aggiunto di nuovo (con
-  `undo` la sua copia nel Cestino resta lì), e ciò che è già stato rimesso a posto da un
-  `undo` o `restore` precedente (tabella `restores` dell'indice) viene saltato. Con
-  `restore`, più copie identiche dello stesso messaggio in un'esecuzione tornano come
-  una sola; `undo` invece le riporta tutte, com'erano prima del `trash`.
+- **Controllo dei duplicati**. Entrambi i comandi saltano gli spostamenti già
+  ripristinati e registrati nella tabella `restores`.
+  `undo` conta le copie già presenti per Message-ID e dimensione e riporta dal
+  Cestino quelle mancanti. `restore` cerca per Message-ID e confronta lo SHA-256
+  di ogni candidato con il backup, anche a parità di dimensione. Scarica i candidati
+  uno alla volta in sola lettura. Se la verifica fallisce, segnala il problema e
+  salta il gruppo. Per più copie identiche carica una sola copia se manca.
 - Anche `undo` e `restore` senza `--yes` mostrano solo un'anteprima.
 
 

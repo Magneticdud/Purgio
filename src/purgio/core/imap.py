@@ -15,7 +15,7 @@ from email.header import decode_header, make_header
 from imapclient import IMAPClient
 from imapclient.response_types import Address, Envelope
 
-from purgio.core.backend import AppendError, FolderError, MoveError
+from purgio.core.backend import AppendError, FolderError, MoveError, MoveRejected
 from purgio.core.models import Direction, MessageInfo
 
 FETCH_BATCH = 500
@@ -77,9 +77,17 @@ class ImapBackend:
                 result.append(_to_message(folder, uid, uidvalidity, direction, data))
         return result
 
+    def _select_readonly(self, folder: str) -> dict:
+        try:
+            return self.client.select_folder(folder, readonly=True)
+        except IMAPClient.AbortError:
+            raise  # connessione caduta
+        except IMAPClient.Error as e:
+            raise FolderError(f"cartella {folder} non accessibile: {e}") from e
+
     def fetch_raw(self, folder: str, uids: Sequence[int]) -> Iterator[tuple[int, bytes]]:
         """Messaggi completi così come sono sul server. BODY.PEEK non tocca il flag \\Seen."""
-        self.client.select_folder(folder, readonly=True)
+        self._select_readonly(folder)
         data = self._fetch(folder, list(uids), [b"BODY.PEEK[]"])
         for uid in uids:
             raw = data.get(uid, {}).get(b"BODY[]")
@@ -108,15 +116,45 @@ class ImapBackend:
         if int(info[b"UIDVALIDITY"]) != uidvalidity:
             raise MoveError(f"UIDVALIDITY di {folder} cambiato: rifai la scansione")
         uids = list(uids)
-        if self.client.has_capability("MOVE"):
-            self.client.move(uids, dest)
-        elif self.client.has_capability("UIDPLUS"):
-            self.client.copy(uids, dest)
-            self.client.delete_messages(uids)
-            self.client.uid_expunge(uids)
-        else:
-            # Senza UIDPLUS un EXPUNGE cancellerebbe anche messaggi non nostri marcati \Deleted.
+        move = self.client.has_capability("MOVE")
+        if not move and not self.client.has_capability("UIDPLUS"):
             raise MoveError("il server non supporta né MOVE né UIDPLUS")
+        try:
+            if move:
+                self.client.move(uids, dest)
+            else:
+                self.client.copy(uids, dest)
+        except IMAPClient.AbortError:
+            raise
+        except IMAPClient.Error as e:
+            reason = f"{folder} → {dest}: {e}"
+            if not move:
+                raise MoveRejected(reason) from e
+            # MOVE può fallire dopo aver spostato parte del gruppo. L'assenza
+            # dalla sorgente non prova da sola l'identità in destinazione.
+            try:
+                missing = self._missing_uids(uids)
+            except IMAPClient.AbortError:
+                raise
+            except IMAPClient.Error as check:
+                raise MoveRejected(f"{reason}, verifica fallita: {check}", uids) from e
+            if missing:
+                reason += ", MOVE parziale possibile, UID assenti in origine"
+            raise MoveRejected(reason, missing) from e
+        try:
+            if not move:
+                self.client.delete_messages(uids)
+                self.client.uid_expunge(uids)
+            return self._missing_uids(uids)
+        except IMAPClient.AbortError:
+            raise
+        except IMAPClient.Error as e:
+            step = "MOVE riuscito" if move else "COPY riuscita"
+            raise MoveRejected(
+                f"{folder} → {dest}: {step}, rimozione in origine non confermata: {e}", uids
+            ) from e
+
+    def _missing_uids(self, uids: list[int]) -> list[int]:
         still_there = set(self.client.search(["UID", ",".join(map(str, uids))]))
         return [u for u in uids if u not in still_there]
 
@@ -129,12 +167,7 @@ class ImapBackend:
         poi confrontato esattamente con quello dell'ENVELOPE. FolderError se la cartella
         non si può aprire (es. inesistente).
         """
-        try:
-            info = self.client.select_folder(folder, readonly=True)
-        except IMAPClient.AbortError:
-            raise  # connessione caduta
-        except IMAPClient.Error as e:
-            raise FolderError(f"cartella {folder} non accessibile: {e}") from e
+        info = self._select_readonly(folder)
         uidvalidity = int(info[b"UIDVALIDITY"])
         wanted = {m for m in message_ids if m}
         uids: set[int] = set()

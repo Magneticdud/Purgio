@@ -139,6 +139,8 @@ def load_config(path: Path) -> tuple[dict[str, Account], str | None, dict]:
                 archive_path = path.parent / archive_path
             archive = str(archive_path)
         rules = parse_rules(raw.get("rules", {}), f"{path}: [account.{name}.rules]")
+        if rules and not raw.get("user"):
+            raise ConfigError(f"{path}: [account.{name}.rules] richiede user nell'account")
         accounts[name] = Account(name, raw.get("host"), raw.get("user"), port, archive, rules)
 
     default = data.get("default_account")
