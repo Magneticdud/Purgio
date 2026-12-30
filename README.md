@@ -17,8 +17,8 @@ Licenza: [AGPL-3.0-or-later](LICENSE).
 ## Cosa tocca e cosa no
 
 - Analizza e modifica **solo INBOX e la cartella della posta inviata**.
-- Le cartelle di archivio e tutte le altre cartelle **non vengono mai toccate** (a parte la
-  creazione di `Archivio/<ANNO>` quando archivi un messaggio).
+- Il comando `archive` crea se necessario le cartelle annuali e vi sposta i messaggi.
+  `undo` può riportarli alla cartella di origine.
 - "Elimina" significa **spostare nel Cestino**, mai cancellare definitivamente.
 - I messaggi con la stella (`\Flagged`) sono sempre protetti.
 
@@ -50,12 +50,31 @@ In sviluppo. Comandi disponibili:
   lettura: le cartelle vengono aperte in readonly e il flag "letto" non cambia);
 - `purgio backup`: copia completa di INBOX e Inviata in una cartella locale o di rete
   (sola lettura sulla casella);
+- `purgio archive`: archivia per anno sul server IMAP un dominio in whitelist;
 - `purgio plan`: anteprima di cosa andrebbe nel Cestino secondo le regole, raggruppata per
   dominio o indirizzo (sola lettura);
 - `purgio trash`: sposta nel Cestino ciò che le regole indicano: i messaggi vecchi e
   pesanti più la lista rossa (questo **modifica** la casella, vedi sotto);
 - `purgio runs`, `purgio undo`, `purgio restore`: elenco delle esecuzioni di `trash` e
   modi per tornare indietro (vedi sotto).
+
+## Archivio annuale IMAP
+
+Con `whitelist = ["*@istruzione.it"]` nelle regole, puoi vedere l'anteprima con:
+
+```sh
+uv run purgio archive --domain istruzione.it --older-than-days 91
+```
+
+Include ogni dimensione, sia ricevute sia inviate (anche se un solo destinatario
+corrisponde). Usa `--no-sent` per limitarti alle ricevute. Esclude messaggi con stella,
+parole protette o data mancante. L'anno segue la data interna IMAP, con ripiego sulla
+data dell'intestazione. Il separatore delle cartelle dipende dal server.
+
+Per spostare i messaggi aggiungi `--yes` e indica la cartella di backup con `--to`
+se manca nella configurazione. Il comando ripete la scansione, verifica la copia di
+sicurezza e registra gli spostamenti per `runs` e `undo`. Le cartelle annuali
+restano sullo stesso server e occupano quota. La whitelist da sola non sposta nulla.
 
 ## Backup
 

@@ -1,7 +1,7 @@
 """Backend IMAP.
 
-Le letture aprono le cartelle in readonly. Le sole scritture sono `move` (Cestino e
-annullamento) e `append` (ripristino dal backup).
+Le letture aprono le cartelle in readonly. Le scritture sono la creazione delle cartelle annuali,
+`move` (Cestino, archivio e annullamento) e `append` (ripristino dal backup).
 """
 
 from __future__ import annotations
@@ -93,6 +93,17 @@ class ImapBackend:
             raw = data.get(uid, {}).get(b"BODY[]")
             if raw is not None:
                 yield uid, raw
+
+    def archive_separator(self) -> str:
+        for _, delimiter, name in self.client.list_folders():
+            if name.upper() == "INBOX" and delimiter:
+                return _text(delimiter)
+        raise FolderError("Il server non indica un separatore per le sottocartelle")
+
+    def ensure_archive(self, destination: str) -> None:
+        for folder in ("Archivio", destination):
+            if not self.client.folder_exists(folder):
+                self.client.create_folder(folder)
 
     def trash_folder(self) -> str | None:
         found = self.client.find_special_folder(b"\\Trash")

@@ -517,3 +517,56 @@ def test_plan_and_trash_say_which_rules_they_use(setup, capsys, tmp_path):
     assert "Regole: solo [rules] (nessun account" in capsys.readouterr().out
     assert cli.main(["plan", "--config", str(config), "--user", "altro@me.it"]) == 0
     assert "Regole: solo [rules] (nessun account" in capsys.readouterr().out
+
+
+def test_annual_groups():
+    from purgio.core.rules import annual_groups
+
+    rules = Rules(whitelist=("*@example.com", "*@other.it"))
+    a = msg(1, size_mb=1)
+    b = msg(2, direction=Direction.SENT, recipients=["a@EXAMPLE.com"], date=datetime(2025, 5, 1))
+    messages = [
+        a,
+        b,
+        msg(3, flags=[r"\Flagged"]),
+        msg(4, subject="fattura"),
+        msg(5, date=RECENT),
+        msg(6, sender="a@other.it"),
+        msg(7, date=datetime.min),
+    ]
+    assert annual_groups(messages, rules, "*@example.com", RECENT, "me@local.it") == {
+        2024: [a],
+        2025: [b],
+    }
+
+
+def test_archive_cli(tmp_path, monkeypatch):
+    from unittest.mock import Mock, call
+
+    from purgio.core.imap import ImapBackend
+
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[account.a]\nhost="imap.test"\nuser="me@test.it"\n'
+        '[account.a.rules]\nwhitelist=["*@example.com"]\n'
+    )
+    client = Mock()
+    client.list_folders.return_value = [([], b".", "INBOX")]
+    client.folder_exists.side_effect = [True, False]
+    backend = ImapBackend("host", "user", "pw", client=client)
+    backend.scan = Mock(side_effect=[[msg(1)], [], [msg(1)], []])
+    backend.move = Mock(return_value=[1])
+    archive = Mock()
+    archive.has.return_value = True
+    archive.verified.return_value = "digest"
+    monkeypatch.setattr(cli, "open_archive", lambda args: archive)
+    monkeypatch.setattr(cli, "get_password", lambda *args: "pw")
+    monkeypatch.setattr("purgio.core.imap.ImapBackend", lambda *args, **kwargs: backend)
+    args = ["archive", "--config", str(config), "--older-than-days", "0", "--domain", "example.com"]
+    assert cli.main(args) == 0
+    client.create_folder.assert_not_called()
+    backend.move.assert_not_called()
+    assert cli.main(args + ["--yes", "--to", str(tmp_path)]) == 0
+    assert client.create_folder.call_args_list == [call("Archivio.2024")]
+    backend.move.assert_called_once_with("INBOX", 1, [1], "Archivio.2024")
+    assert archive.record_move.call_args.args[-1] == "Archivio.2024"

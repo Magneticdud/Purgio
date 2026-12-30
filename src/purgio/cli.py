@@ -315,6 +315,70 @@ def cmd_trash(args: argparse.Namespace) -> int:
     return 1 if res.errors else 0
 
 
+def cmd_archive(args: argparse.Namespace) -> int:
+    from datetime import timedelta
+
+    from purgio.core.backend import FolderError
+    from purgio.core.backup import backup_messages
+    from purgio.core.cleanup import move_verified
+    from purgio.core.imap import ImapBackend
+    from purgio.core.rules import annual_groups
+
+    pattern = "*@" + args.domain.lower().removeprefix("@")
+    if pattern not in args.rules.whitelist:
+        print(f"Dominio assente dalla whitelist: {pattern}", file=sys.stderr)
+        return 2
+    password = get_password(args.user, args.host, args.save_password)
+    backend = ImapBackend(args.host, args.user, password, port=args.port)
+    try:
+        sep = backend.archive_separator()
+        cutoff = datetime.now() - timedelta(days=args.older_than_days)
+        groups = annual_groups(
+            scan_for_rules(backend, args), args.rules, pattern, cutoff, args.user
+        )
+        print(f"Archivio IMAP {pattern} prima del {cutoff:%d/%m/%Y %H:%M}. Quota invariata.")
+        for year, batch in sorted(groups.items()):
+            received = sum(m.direction is Direction.RECEIVED for m in batch)
+            print(
+                f"Archivio{sep}{year}: {received} ricevute, "
+                f"{len(batch) - received} inviate, {human_size(sum(m.size for m in batch))}"
+            )
+        if not groups:
+            print("Nessun messaggio da archiviare.")
+            return 0
+        if not args.yes:
+            print("Solo anteprima. Per procedere usa --yes e indica il backup con --to.")
+            return 0
+        archive = open_archive(args)
+        if archive is None:
+            return 2
+        try:
+            run = journal_id("archive")
+            print(f"Esecuzione {run}")
+            for year, batch in sorted(groups.items()):
+                dest = f"Archivio{sep}{year}"
+                backup_messages(backend, archive, batch, progress=backup_progress)
+                backend.ensure_archive(dest)
+                result = move_verified(backend, archive, batch, dest, run)
+                print(
+                    f"{dest}: spostati {len(result.moved)}/{len(batch)}, "
+                    f"senza backup valido {len(result.unverified)}"
+                )
+                report_move_problems(len(result.uncertain), len(result.not_moved))
+                for error in result.errors:
+                    print(error, file=sys.stderr)
+                if len(result.moved) != len(batch):
+                    return 1
+        finally:
+            archive.close()
+    except FolderError as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        backend.close()
+    return 0
+
+
 def cmd_runs(args: argparse.Namespace) -> int:
     archive = open_archive(args)
     if archive is None:
@@ -324,12 +388,12 @@ def cmd_runs(args: argparse.Namespace) -> int:
     finally:
         archive.close()
     if not runs:
-        print("Nessuna esecuzione di «purgio trash» registrata in questo archivio.")
+        print("Nessuna esecuzione registrata in questo archivio.")
         return 0
-    print(f"{'esecuzione':<17}  {'data (UTC)':<19}  {'messaggi':>8}  {'liberati':>9}  stato")
+    print(f"{'esecuzione':<17}  {'data (UTC)':<19}  {'messaggi':>8}  {'volume':>9}  stato")
     for r in runs:
         if r.restored == 0:
-            state = "nel Cestino"
+            state = "archiviata" if r.run_id.startswith("archive-") else "nel Cestino"
         elif r.restored >= r.count:
             state = "annullata"
         else:
@@ -359,7 +423,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
             return 1
         size = sum(m.size or 0 for m in pending)
         print(
-            f"Esecuzione {args.run_id}: {len(pending)} messaggi da riportare dal Cestino "
+            f"Esecuzione {args.run_id}: {len(pending)} messaggi da riportare in origine "
             f"({human_size(size)}), {len(done)} già rimessi a posto."
         )
         for m in pending[: args.show]:
@@ -399,7 +463,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
         )
     if res.not_found:
         print(
-            f"{len(res.not_found)} non trovati nel Cestino (svuotato?). Si possono ricaricare "
+            f"{len(res.not_found)} non trovati a destinazione. Si possono ricaricare "
             f"dal backup con: purgio restore --run {args.run_id} …"
         )
     for why in res.folder_errors:
@@ -549,6 +613,13 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--top", type=int, default=20, help="quante righe per classifica")
     scan.set_defaults(func=cmd_scan)
 
+    annual = sub.add_parser("archive", parents=[account], help="archivia per anno sul server IMAP")
+    annual.add_argument("--domain", required=True, help="dominio in whitelist")
+    annual.add_argument("--older-than-days", type=days, required=True, help="età minima in giorni")
+    annual.add_argument("--yes", action="store_true", help="sposta dopo il backup")
+    annual.add_argument("--to", help=TO_HELP)
+    annual.set_defaults(func=cmd_archive)
+
     backup = sub.add_parser(
         "backup",
         parents=[account],
@@ -584,9 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
     trash.add_argument("--yes", action="store_true", help="procedi davvero (senza: solo anteprima)")
     trash.set_defaults(func=cmd_trash)
 
-    runs = sub.add_parser(
-        "runs", help="elenca le esecuzioni di «trash» (solo indice locale, non si collega)"
-    )
+    runs = sub.add_parser("runs", help="elenca le esecuzioni di trash e archive (indice locale)")
     add_account_options(runs)
     runs.add_argument("--to", help=TO_HELP)
     runs.set_defaults(func=cmd_runs)
@@ -594,7 +663,7 @@ def build_parser() -> argparse.ArgumentParser:
     undo = sub.add_parser(
         "undo",
         parents=[account],
-        help="riporta dal Cestino alla cartella d'origine i messaggi di un'esecuzione",
+        help="riporta alla cartella d'origine i messaggi di un'esecuzione",
     )
     undo.add_argument("run_id", help="l'esecuzione da annullare (vedi «purgio runs»)")
     undo.add_argument("--to", help=TO_HELP)
@@ -608,7 +677,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="ricarica sulla casella dei .eml dell'archivio (APPEND, con data e flag)",
     )
     restore.add_argument("files", nargs="*", help="file .eml dell'archivio da ricaricare")
-    restore.add_argument("--run", help="ricarica tutti i messaggi di un'esecuzione di «trash»")
+    restore.add_argument(
+        "--run", help="ricarica tutti i messaggi di un'esecuzione di trash o archive"
+    )
     restore.add_argument(
         "--folder", help="cartella di destinazione (default: quella d'origine del messaggio)"
     )
@@ -626,9 +697,9 @@ def apply_config(args: argparse.Namespace) -> None:
     cli = {"host": args.host, "user": args.user}
     # Non tutti i comandi hanno --to (scan) o --port (runs): si risolve solo ciò che esiste.
     for opt, key in (("to", "archive"), ("port", "port")):
-        if hasattr(args, opt):
+        if hasattr(args, opt) and not (args.func is cmd_archive and opt == "to" and not args.yes):
             cli[key] = getattr(args, opt)
-    with_rules = args.func in (cmd_plan, cmd_trash)
+    with_rules = args.func in (cmd_plan, cmd_trash, cmd_archive)
     out = resolve(cli, args.account, args.config, with_rules=with_rules)
     if with_rules:
         args.rules = out["rules"]

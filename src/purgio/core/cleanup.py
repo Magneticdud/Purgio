@@ -110,11 +110,11 @@ class TrashResult:
         return sum(m.size for m in self.moved)
 
 
-def move_to_trash(
+def move_verified(
     backend,
     archive: Archive,
     messages: Iterable[MessageInfo],
-    trash: str,
+    destination: str,
     run_id: str,
     progress: Callable[[TrashResult, int], None] | None = None,
 ) -> TrashResult:
@@ -132,7 +132,9 @@ def move_to_trash(
             batch = verified[i : i + MOVE_BATCH]
             uidvalidity = batch[0][0].uidvalidity
             try:
-                moved = set(backend.move(folder, uidvalidity, [m.uid for m, _ in batch], trash))
+                moved = set(
+                    backend.move(folder, uidvalidity, [m.uid for m, _ in batch], destination)
+                )
             except MoveRejected as e:
                 result.errors.append(str(e))
                 for m, _ in batch:
@@ -143,10 +145,14 @@ def move_to_trash(
                 continue
             for m, digest in batch:
                 if m.uid in moved:
-                    archive.record_move(run_id, m, digest, trash)
+                    archive.record_move(run_id, m, digest, destination)
                     result.moved.append(m)
                 else:
                     result.not_moved.append(m)
             if progress:
                 progress(result, len(todo))
     return result
+
+
+def move_to_trash(backend, archive, messages, trash, run_id, progress=None):
+    return move_verified(backend, archive, messages, trash, run_id, progress)

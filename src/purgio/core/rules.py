@@ -314,3 +314,21 @@ def group_plan(items: Iterable[Planned], own_addresses: Iterable[str] = ()) -> l
         key, by_domain = group_key(p.message, own)
         groups.setdefault(key, PlanGroup(key, by_domain)).items.append(p)
     return sorted(groups.values(), key=lambda g: g.size, reverse=True)
+
+
+def annual_groups(
+    messages: Iterable[MessageInfo], rules: Rules, pattern: str, cutoff: datetime, user: str
+) -> dict[int, list[MessageInfo]]:
+    """Solo il dominio scelto, senza applicare le soglie del Cestino."""
+    groups: dict[int, list[MessageInfo]] = {}
+    for m in messages:
+        if m.date.year == 1 or _naive(m.date) >= _naive(cutoff):
+            continue
+        if not any(
+            (r := rules.rule_for(a)) and r.kind is RuleKind.WHITELIST and r.pattern == pattern
+            for a in _who(m, {user.lower()})
+        ):
+            continue
+        if not protection_reason(m, rules.keywords):
+            groups.setdefault(m.date.year, []).append(m)
+    return groups
